@@ -42,7 +42,7 @@ jobs:
           - os: windows-latest
             platform_key: win32-x64
             binary_name: alo-printer-agent.exe
-          - os: macos-14
+          - os: macos-latest
             platform_key: darwin-arm64
             binary_name: alo-printer-agent
           - os: macos-15-intel
