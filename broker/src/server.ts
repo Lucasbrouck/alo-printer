@@ -67,7 +67,8 @@ export function createBrokerServer(
   const store = new BrokerStore(
     config.jwtSecret,
     config.accessTokenTtlSec,
-    config.pairCodeTtlMs
+    config.pairCodeTtlMs,
+    config.stateFilePath
   );
   const objectStore = new LocalEncryptedObjectStore(config.blobEncryptionKey);
   const eventBus = new InMemoryEventBus();

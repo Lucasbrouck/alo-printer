@@ -21,6 +21,7 @@ export interface BrokerConfig {
   rateLimitMaxJobs: number;
   pairRateLimitMaxPerMin: number;
   webDemoDir: string;
+  stateFilePath?: string;
   ephemeralSecrets: boolean;
   githubRepo?: string;
   githubToken?: string;
@@ -82,6 +83,9 @@ export function loadBrokerConfig(overrides: Partial<BrokerConfig> = {}): BrokerC
     rateLimitMaxJobs: Number(process.env.RATE_LIMIT_MAX_JOBS ?? 30),
     pairRateLimitMaxPerMin: Number(process.env.PAIR_RATE_LIMIT_MAX ?? 30),
     webDemoDir: path.resolve(__dirname, "../../web-demo"),
+    stateFilePath: process.env.DATA_DIR
+      ? path.join(process.env.DATA_DIR, "broker-state.json")
+      : undefined,
     ephemeralSecrets,
     githubRepo: process.env.GITHUB_REPO || undefined,
     githubToken: process.env.GITHUB_TOKEN || undefined,

@@ -428,9 +428,11 @@ bool usbPrinterPrintSelfTest(
     const String& ipAddr,
     const String& formatMode,
     bool brokerOnline,
-    const String& escposMode) {
+    const String& escposMode,
+    const String& claimCode) {
   if (!usbPrinterIsConnected()) return false;
 
+  String codeLine = claimCode.length() > 0 ? claimCode : "---";
   String body;
   if (formatMode == "tspl") {
     body = "SIZE 60 mm,40 mm\r\n";
@@ -442,8 +444,8 @@ bool usbPrinterPrintSelfTest(
     body += "SET TEAR ON\r\n";
     body += "DIRECTION 1\r\n";
     body += "CLS\r\n";
-    body += "TEXT 28,28,\"3\",0,1,1,\"ALO PRINTER ESP32-S3\"\r\n";
-    body += "TEXT 28,76,\"2\",0,1,1,\"Teste USB TSPL OK!\"\r\n";
+    body += "TEXT 28,24,\"3\",0,1,1,\"ALO PRINTER ESP32-S3\"\r\n";
+    body += "TEXT 28,68,\"3\",0,1,1,\"CODIGO: " + codeLine + "\"\r\n";
     body += "TEXT 28,116,\"2\",0,1,1,\"IP: " + ipAddr + "\"\r\n";
     body += "TEXT 28,152,\"2\",0,1,1,\"Broker: " + String(brokerOnline ? "ONLINE" : "OFFLINE") + "\"\r\n";
     body += "TEXT 28,188,\"2\",0,1,1,\"FW: " ALO_FW_VERSION "\"\r\n";
@@ -454,11 +456,11 @@ bool usbPrinterPrintSelfTest(
     body += "\x1B\x61\x01";  // center
     body += "\x1B\x45\x01";  // bold on
     body += "ALO PRINTER ESP32-S3\n";
+    body += "CODIGO: " + codeLine + "\n";
     body += "\x1B\x45\x00";  // bold off
-    body += "Teste USB OK | FW " ALO_FW_VERSION "\n";
-    body += "IP: " + ipAddr + "\n";
-    body += "Broker: " + String(brokerOnline ? "ONLINE" : "OFFLINE") + "\n";
+    body += "IP: " + ipAddr + " | " + String(brokerOnline ? "ONLINE" : "OFFLINE") + "\n";
     body += "USB: " + usbPrinterGetName() + "\n";
+    body += "FW: " ALO_FW_VERSION "\n";
     body += "------------------------\n";
     if (escposMode == "continuous") {
       body += "\x1B\x64\x03"; // ESC d 3 (feed on continuous receipt roll)

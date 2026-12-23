@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import type {
   AgentUpdateStatus,
   JobStatusValue,
@@ -117,6 +119,18 @@ export type RotateResult =
   | { ok: true; credentials: IssuedCredentials }
   | { ok: false; reason: "invalid" | "revoked" | "refresh_reuse"; agentId?: string; tenantId?: string };
 
+interface PersistedAgentRecord extends Omit<AgentRecord, "usedRefreshTokenHashes"> {
+  usedRefreshTokenHashes: string[];
+}
+
+interface PersistedBrokerState {
+  version: 1;
+  agents: PersistedAgentRecord[];
+  preApproved: PreApprovedPairing[];
+  jobs: PrintJobRecord[];
+  auditLogs: AuditLogEntry[];
+}
+
 export class BrokerStore {
   private readonly tenantsByToken = new Map<string, TenantRecord>();
   private readonly tenantsById = new Map<string, TenantRecord>();
@@ -133,9 +147,102 @@ export class BrokerStore {
   constructor(
     private readonly jwtSecret: string,
     private readonly accessTokenTtlSec: number,
-    private readonly pairCodeTtlMs: number
+    private readonly pairCodeTtlMs: number,
+    private readonly stateFilePath?: string
   ) {
     this.seedDemoTenants();
+    this.loadFromDisk();
+  }
+
+  private loadFromDisk(): void {
+    if (!this.stateFilePath || !fs.existsSync(this.stateFilePath)) {
+      return;
+    }
+    try {
+      const raw = fs.readFileSync(this.stateFilePath, "utf8");
+      const parsed = JSON.parse(raw) as Partial<PersistedBrokerState>;
+      if (!parsed || parsed.version !== 1) {
+        return;
+      }
+
+      const now = Date.now();
+      for (const a of parsed.agents ?? []) {
+        const usedSet = new Set<string>(a.usedRefreshTokenHashes ?? []);
+        const agent: AgentRecord = {
+          ...a,
+          online: false,
+          usedRefreshTokenHashes: usedSet,
+        };
+        this.agents.set(agent.agentId, agent);
+        if (agent.activeRefreshTokenHash) {
+          this.agentIdByRefreshHash.set(agent.activeRefreshTokenHash, agent.agentId);
+        }
+        for (const oldHash of usedSet) {
+          this.agentIdByRefreshHash.set(oldHash, agent.agentId);
+        }
+        if (!agent.revokedAt) {
+          if (agent.claimCode) {
+            this.claimedByCode.set(agent.claimCode, agent.agentId);
+          }
+          if (agent.hardwareId) {
+            this.claimedByHardwareId.set(agent.hardwareId, agent.agentId);
+          }
+        }
+      }
+
+      for (const pre of parsed.preApproved ?? []) {
+        if (pre && pre.userCode && now <= pre.expiresAt) {
+          this.preApprovedByUserCode.set(pre.userCode, pre);
+        }
+      }
+
+      for (const job of parsed.jobs ?? []) {
+        if (job && job.jobId) {
+          this.jobs.set(job.jobId, job);
+        }
+      }
+
+      if (Array.isArray(parsed.auditLogs)) {
+        this.auditLogs.push(...parsed.auditLogs.slice(0, 300));
+      }
+    } catch (err) {
+      console.warn(
+        `[BrokerStore] Failed to load state from ${this.stateFilePath}:`,
+        err instanceof Error ? err.message : err
+      );
+    }
+  }
+
+  private persistToDisk(): void {
+    if (!this.stateFilePath) {
+      return;
+    }
+    try {
+      const dir = path.dirname(this.stateFilePath);
+      fs.mkdirSync(dir, { recursive: true });
+      const recentJobs = [...this.jobs.values()]
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .slice(0, 100);
+      const snapshot: PersistedBrokerState = {
+        version: 1,
+        agents: [...this.agents.values()].map((a) => ({
+          ...a,
+          online: false,
+          usedRefreshTokenHashes: [...a.usedRefreshTokenHashes],
+        })),
+        preApproved: [...this.preApprovedByUserCode.values()],
+        jobs: recentJobs,
+        auditLogs: this.auditLogs.slice(0, 300),
+      };
+      const tmpPath = `${this.stateFilePath}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(snapshot), "utf8");
+      fs.renameSync(tmpPath, this.stateFilePath);
+    } catch (err) {
+      console.warn(
+        `[BrokerStore] Failed to persist state to ${this.stateFilePath}:`,
+        err instanceof Error ? err.message : err
+      );
+    }
   }
 
   private seedDemoTenants(): void {
@@ -263,6 +370,7 @@ export class BrokerStore {
           label: preApproved.label,
         },
       });
+      this.persistToDisk();
     }
 
     this.pairingByDeviceCode.set(session.deviceCode, session);
@@ -316,6 +424,7 @@ export class BrokerStore {
             label: input.label,
           },
         });
+        this.persistToDisk();
         return { ok: true, preApproved: true, userCode: normalized, label: input.label };
       }
       return { ok: false, reason: "not_found" };
@@ -422,6 +531,7 @@ export class BrokerStore {
       agentId,
       meta: { label: agent.label, hostname: agent.hostname, platform: agent.platform },
     });
+    this.persistToDisk();
 
     return {
       status: "approved",
@@ -459,6 +569,7 @@ export class BrokerStore {
         agentId: agent.agentId,
         meta: { reason: "Previously rotated refresh token replayed; device revoked." },
       });
+      this.persistToDisk();
       return {
         ok: false,
         reason: "refresh_reuse",
@@ -499,6 +610,7 @@ export class BrokerStore {
       action: "TOKEN_ROTATED",
       agentId: agent.agentId,
     });
+    this.persistToDisk();
 
     return {
       ok: true,
@@ -575,6 +687,7 @@ export class BrokerStore {
     }
     agent.lastSeenAt = Date.now();
     agent.online = true;
+    this.persistToDisk();
   }
 
   updateAgentDefaultPrinter(agentId: string, printerName: string | null): void {
@@ -582,6 +695,7 @@ export class BrokerStore {
     if (!agent) return;
     agent.defaultLabelPrinter = printerName;
     agent.lastSeenAt = Date.now();
+    this.persistToDisk();
   }
 
   updateAgentUpdateStatus(agentId: string, updateStatus: AgentUpdateStatus): void {
@@ -589,6 +703,7 @@ export class BrokerStore {
     if (!agent) return;
     agent.updateStatus = updateStatus;
     agent.lastSeenAt = Date.now();
+    this.persistToDisk();
   }
 
   updateAgentPrinters(agentId: string, printers: PrinterInfo[]): void {
@@ -596,6 +711,7 @@ export class BrokerStore {
     if (!agent) return;
     agent.printers = printers;
     agent.lastSeenAt = Date.now();
+    this.persistToDisk();
   }
 
   revokeAgent(
@@ -626,12 +742,14 @@ export class BrokerStore {
         agentId,
         meta: { reason, claimCode: agent.claimCode },
       });
+      this.persistToDisk();
     }
     return agent;
   }
 
   createJob(job: PrintJobRecord): PrintJobRecord {
     this.jobs.set(job.jobId, job);
+    this.persistToDisk();
     return job;
   }
 
@@ -651,6 +769,7 @@ export class BrokerStore {
     if (error !== undefined) {
       job.error = error;
     }
+    this.persistToDisk();
     return job;
   }
 

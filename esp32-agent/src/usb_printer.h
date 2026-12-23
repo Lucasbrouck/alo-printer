@@ -14,4 +14,5 @@ bool usbPrinterPrintSelfTest(
     const String& ipAddr,
     const String& formatMode,
     bool brokerOnline,
-    const String& escposMode = "gap");
+    const String& escposMode = "gap",
+    const String& claimCode = "");

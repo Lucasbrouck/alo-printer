@@ -1188,4 +1188,133 @@ describe("Alô Printer — E2E Functional & Security Suite", () => {
       await broker.close();
     }
   });
+
+  it("19. Persistent BrokerStore survives restart without unpairing ESP32-S3 or losing Claim Once lock", async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "alo-broker-persist-"));
+    const stateFilePath = path.join(tempDir, "broker-state.json");
+    const fixedSecret = "a".repeat(64);
+    const fixedSig = "b".repeat(64);
+
+    const broker1 = createBrokerServer({
+      port: 0,
+      host: "127.0.0.1",
+      jwtSecret: fixedSecret,
+      blobSigningSecret: fixedSig,
+      stateFilePath,
+    });
+    let broker2: ReturnType<typeof createBrokerServer> | undefined;
+    let ws1: WebSocket | undefined;
+    let ws2: WebSocket | undefined;
+
+    try {
+      const { baseUrl: url1 } = await broker1.listen();
+      const hardwareId = "esp32s3-persist123456";
+      const claimCode = "P9M-3K7";
+
+      const initRes = await fetch(`${url1}/api/agents/pair/init`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          hostname: "ESP32-S3-PERSIST",
+          platform: "esp32-s3",
+          version: "0.8.3-esp32",
+          hardwareId,
+          preferredUserCode: claimCode,
+        }),
+      });
+      assert.equal(initRes.status, 201);
+      const { deviceCode } = (await initRes.json()) as { deviceCode: string };
+
+      const approveRes = await fetch(`${url1}/api/agents/pair/approve`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Demo-Tenant-Token": MATRIZ_TOKEN,
+        },
+        body: JSON.stringify({ userCode: claimCode, label: "Cozinha Persistida" }),
+      });
+      assert.equal(approveRes.status, 200);
+
+      const poll = await pollPairingOnce(url1, deviceCode);
+      assert.equal(poll.status, "approved");
+
+      ws1 = new WebSocket(url1.replace(/^http/, "ws") + "/ws/agent", {
+        headers: { Authorization: `Bearer ${poll.credentials.accessToken}` },
+      });
+      ws1.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString("utf8"));
+        if (msg.type === "broker.welcome") {
+          ws1!.send(
+            JSON.stringify({
+              type: "agent.hello",
+              version: "0.8.3-esp32",
+              hostname: "ESP32-S3-PERSIST",
+              platform: "esp32-s3",
+              supportedFormats: ["tspl", "escpos"],
+              printers: [{ name: "Impressora Dedicada (ESP32)", isDefault: true, status: "online" }],
+              defaultLabelPrinter: "Impressora Dedicada (ESP32)",
+            })
+          );
+        }
+      });
+      await new Promise<void>((resolve, reject) => {
+        ws1!.once("open", () => resolve());
+        ws1!.once("error", reject);
+      });
+      await waitFor(() => (broker1.wsGateway.isAgentOnline(poll.credentials.agentId) ? true : null));
+      ws1.close();
+      ws1 = undefined;
+      await broker1.close();
+
+      // Simulate Railway redeploy / restart with SAME state file & secret
+      broker2 = createBrokerServer({
+        port: 0,
+        host: "127.0.0.1",
+        jwtSecret: fixedSecret,
+        blobSigningSecret: fixedSig,
+        stateFilePath,
+      });
+      const { baseUrl: url2 } = await broker2.listen();
+
+      // 1. Saved refreshToken rotates cleanly with HTTP 200 (no re-pairing!)
+      const refreshRes = await fetch(`${url2}/api/agents/token/refresh`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refreshToken: poll.credentials.refreshToken }),
+      });
+      assert.equal(refreshRes.status, 200);
+      const refreshed = (await refreshRes.json()) as { accessToken: string; refreshToken: string };
+      assert.ok(refreshed.accessToken);
+      assert.ok(refreshed.refreshToken);
+
+      // 2. WebSocket reconnects with refreshed token and reports online
+      ws2 = new WebSocket(url2.replace(/^http/, "ws") + "/ws/agent", {
+        headers: { Authorization: `Bearer ${refreshed.accessToken}` },
+      });
+      await new Promise<void>((resolve, reject) => {
+        ws2!.once("open", () => resolve());
+        ws2!.once("error", reject);
+      });
+      await waitFor(() => (broker2!.wsGateway.isAgentOnline(poll.credentials.agentId) ? true : null));
+
+      // 3. Claim Once lock is still enforced across restart
+      const stealRes = await fetch(`${url2}/api/agents/pair/approve`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Demo-Tenant-Token": FILIAL_TOKEN,
+        },
+        body: JSON.stringify({ userCode: claimCode, label: "Tentativa Indevida" }),
+      });
+      assert.equal(stealRes.status, 409);
+      const stealBody = (await stealRes.json()) as { code: string };
+      assert.equal(stealBody.code, "ALREADY_CLAIMED");
+    } finally {
+      ws1?.close();
+      ws2?.close();
+      await broker1.close().catch(() => {});
+      await broker2?.close().catch(() => {});
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -14,6 +14,7 @@ static UiState uiState;
 static bool btnLeftPrev = true;
 static uint32_t btnRightDownMs = 0;
 static bool btnRightActive = false;
+static uint32_t lastWifiRetryMs = 0;
 
 static void onUsbPrinterChanged(bool connected, const String& printerName) {
   brokerClientNotifyPrinterChanged(connected, printerName);
@@ -57,7 +58,8 @@ static void triggerSelfTest() {
       uiState.wifiIp.length() ? uiState.wifiIp : "Sem Wi-Fi",
       agentCfg.preferredFormat,
       brokerClientIsOnline(),
-      agentCfg.escposMode);
+      agentCfg.escposMode,
+      getFactoryClaimCode());
   if (ok) {
     uiState.printedCount++;
     displayUiUpdate(uiState, true);
@@ -170,8 +172,12 @@ void setup() {
   }
 
   if (!connectWifi()) {
-    wifiPortalBegin(agentCfg, uiState, false);
-    return;
+    // Keep retrying saved Wi-Fi automatically instead of trapping a headless device in Captive Portal
+    Serial.println("[WIFI] Roteador ainda indisponivel; tentando reconectar em segundo plano...");
+    uiState.view = UiView::CONNECTING;
+    uiState.statusLine = "Aguardando Wi-Fi...";
+    displayUiUpdate(uiState, true);
+    lastWifiRetryMs = millis();
   }
 
   brokerClientBegin(agentCfg, uiState);
@@ -195,6 +201,11 @@ void loop() {
 
   if (wifiOk) {
     brokerClientLoop();
+  } else if (agentCfg.hasWifi() && agentCfg.isPaired() && millis() - lastWifiRetryMs >= 15000) {
+    lastWifiRetryMs = millis();
+    Serial.printf("[WIFI] Tentando reconectar em '%s'...\n", agentCfg.wifiSsid.c_str());
+    WiFi.disconnect(false, false);
+    WiFi.begin(agentCfg.wifiSsid.c_str(), agentCfg.wifiPass.c_str());
   }
 
   delay(5);
