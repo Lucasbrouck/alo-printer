@@ -29,6 +29,7 @@ jobs:
       - name: Run E2E functional & security tests (dry-run)
         env:
           ALO_PRINTER_DRY_RUN: "1"
+          ALO_PRINTER_MOCK_PRINTERS: "Virtual-Thermal-Label-60x40"
         run: npm test
 
   build-installers:
@@ -77,7 +78,8 @@ jobs:
             codesign --remove-signature "dist-release/${{ matrix.binary_name }}" || true
             npx --yes postject "dist-release/${{ matrix.binary_name }}" NODE_SEA_BLOB dist-release/sea-prep.blob \
               --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2 \
-              --macho-segment-name NODE_SEA
+              --macho-segment-name NODE_SEA \
+              --overwrite
             if [ -n "${{ secrets.APPLE_SIGNING_IDENTITY }}" ]; then
               codesign --force --options runtime --timestamp --sign "${{ secrets.APPLE_SIGNING_IDENTITY }}" "dist-release/${{ matrix.binary_name }}"
             else
@@ -85,18 +87,30 @@ jobs:
             fi
           else
             npx --yes postject "dist-release/${{ matrix.binary_name }}" NODE_SEA_BLOB dist-release/sea-prep.blob \
-              --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2
+              --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2 \
+              --overwrite
           fi
           chmod +x "dist-release/${{ matrix.binary_name }}"
+          echo "Smoke testing compiled binary..."
+          ./dist-release/${{ matrix.binary_name }} --version
 
       - name: Inject SEA blob (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $nodePath = (Get-Command node).Source
-          Copy-Item $nodePath "dist-release/${{ matrix.binary_name }}"
-          npx --yes postject "dist-release/${{ matrix.binary_name }}" NODE_SEA_BLOB dist-release/sea-prep.blob `
-            --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2
+          $exePath = "dist-release\${{ matrix.binary_name }}"
+          Copy-Item $nodePath $exePath -Force
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -like "*\x64\signtool.exe" } | Sort-Object FullName -Descending | Select-Object -First 1
+          if ($signtool) {
+            & $signtool.FullName remove /s $exePath | Out-Null
+          }
+          npx --yes postject $exePath NODE_SEA_BLOB dist-release/sea-prep.blob `
+            --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2 `
+            --overwrite
+          Write-Host "Smoke testing compiled Windows executable..."
+          & $exePath --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package Windows per-user installer (.exe via Inno Setup)
         if: runner.os == 'Windows'

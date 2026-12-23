@@ -186,6 +186,21 @@ async function loadLatestRelease() {
     if (!res.ok) return;
     const data = await res.json();
 
+    if (data.status === "building") {
+      els.releaseVersionPill.textContent = "Compilando no GitHub Actions...";
+      els.detectedOsText.textContent = data.notes || "Compilando instaladores oficiais...";
+      els.primaryDownloadBtn.href = data.githubReleasesUrl || "https://github.com/Lucasbrouck/alo-printer/releases";
+      els.primaryDownloadBtn.target = "_blank";
+      els.primaryDownloadBtn.rel = "noopener noreferrer";
+      els.primaryDownloadBtn.textContent = "Acompanhar build no GitHub";
+      els.primaryDownloadMeta.textContent = "A página atualiza automaticamente a cada 15s quando o instalador estiver pronto.";
+      els.otherPlatformsGrid.innerHTML = `<p class="empty">Instaladores reais para Windows, macOS e Linux serão exibidos aqui assim que a release for publicada.</p>`;
+      setTimeout(loadLatestRelease, 15000);
+      return;
+    }
+
+    els.primaryDownloadBtn.removeAttribute("target");
+    els.primaryDownloadBtn.removeAttribute("rel");
     els.releaseVersionPill.textContent = `v${data.version} · ${data.source === "github" ? "GitHub Release" : "Demo assinada"}`;
     const rec = data.recommended;
     if (rec) {

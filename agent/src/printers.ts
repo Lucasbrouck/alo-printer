@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
+import path from "node:path";
 import { promisify } from "node:util";
 import pdfToPrinter from "pdf-to-printer";
 import type { PrinterInfo, ScaleMode } from "@alo-printer/shared";
@@ -30,6 +31,30 @@ function normalizePrinterStatus(raw: unknown): string {
   return String(raw);
 }
 
+function getMockPrintersFromEnv(): PrinterInfo[] {
+  const raw = process.env.ALO_PRINTER_MOCK_PRINTERS;
+  if (!raw || !raw.trim()) return [];
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((name) => ({
+      name,
+      driver: "Virtual CI Driver",
+      status: "Ready",
+    }));
+}
+
+async function resolveSumatraPdfPath(): Promise<string | undefined> {
+  const besideExe = path.join(path.dirname(process.execPath), "SumatraPDF-3.4.6-32.exe");
+  try {
+    await fs.access(besideExe);
+    return besideExe;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Enumerates real printers installed in the host OS using argument-array
  * invocations (never shell string interpolation).
@@ -48,20 +73,21 @@ export async function listLocalPrinters(): Promise<PrinterInfo[]> {
     );
 
     const trimmed = stdout.trim();
-    if (!trimmed) return [];
+    if (!trimmed) return getMockPrintersFromEnv();
 
     const parsed = JSON.parse(trimmed) as
       | { Name?: string; DriverName?: string; PrinterStatus?: unknown }
       | Array<{ Name?: string; DriverName?: string; PrinterStatus?: unknown }>;
 
     const items = Array.isArray(parsed) ? parsed : [parsed];
-    return items
+    const printers = items
       .filter((p) => typeof p.Name === "string" && p.Name.trim().length > 0)
       .map((p) => ({
         name: p.Name!.trim(),
         driver: typeof p.DriverName === "string" ? p.DriverName : undefined,
         status: normalizePrinterStatus(p.PrinterStatus),
       }));
+    return printers.length > 0 ? printers : getMockPrintersFromEnv();
   }
 
   // macOS & Linux via CUPS `lpstat -p`
@@ -79,9 +105,9 @@ export async function listLocalPrinters(): Promise<PrinterInfo[]> {
         });
       }
     }
-    return printers;
+    return printers.length > 0 ? printers : getMockPrintersFromEnv();
   } catch {
-    return [];
+    return getMockPrintersFromEnv();
   }
 }
 
@@ -138,11 +164,13 @@ export async function printPdfSilently(
   }
 
   if (process.platform === "win32") {
+    const sumatraPdfPath = await resolveSumatraPdfPath();
     await pdfToPrinter.print(options.pdfPath, {
       printer: matched.name,
       copies: safeCopies,
       scale: options.scaleMode === "noscale" ? "noscale" : "fit",
       silent: true,
+      ...(sumatraPdfPath ? { sumatraPdfPath } : {}),
     });
   } else {
     await execFileAsync("lp", [

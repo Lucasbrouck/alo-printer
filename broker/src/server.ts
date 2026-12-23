@@ -21,7 +21,7 @@ import { InMemoryEventBus, type EventBus } from "./eventBus.js";
 import { generateLabelPdf } from "./labelGenerator.js";
 import { LocalEncryptedObjectStore, type ObjectStore } from "./objectStore.js";
 import { SlidingWindowRateLimiter } from "./rateLimit.js";
-import { ReleaseService } from "./releases.js";
+import { ReleaseService, ReleaseUnavailableError } from "./releases.js";
 import { BrokerStore, type TenantRecord } from "./store.js";
 import { WsGateway } from "./wsGateway.js";
 
@@ -196,6 +196,13 @@ export function createBrokerServer(
       res.setHeader("Cache-Control", "no-cache");
       res.send(target.data);
     } catch (err) {
+      if (err instanceof ReleaseUnavailableError) {
+        res.status(503).json({
+          error:
+            "Instalador oficial ainda está sendo compilado no GitHub Actions. Tente novamente em instantes.",
+        });
+        return;
+      }
       const msg = err instanceof Error ? err.message : "Failed to download installer";
       res.status(502).json({ error: msg });
     }

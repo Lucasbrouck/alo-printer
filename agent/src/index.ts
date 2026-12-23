@@ -6,6 +6,10 @@ import { OsCredentialVault } from "./vault.js";
 
 async function main(): Promise<void> {
   const config = loadAgentConfig();
+  if (process.argv.includes("--version") || process.argv.includes("-v")) {
+    console.log(config.version);
+    process.exit(0);
+  }
   const vault = new OsCredentialVault(config.dataDir);
 
   let updater: AgentUpdater | undefined;

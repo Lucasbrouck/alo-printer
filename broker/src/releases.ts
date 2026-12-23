@@ -51,6 +51,13 @@ const DEMO_PLATFORMS: DemoPlatformMeta[] = [
   },
 ];
 
+export class ReleaseUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ReleaseUnavailableError";
+  }
+}
+
 export class ReleaseService {
   private cached: { bundle: SignedReleaseBundle; expiresAt: number } | null = null;
   private demoVersion: string;
@@ -181,18 +188,15 @@ export class ReleaseService {
     }
 
     let bundle: SignedReleaseBundle;
-    let ttlMs = this.config.releaseCacheTtlMs;
-
     if (this.config.githubRepo) {
+      // Never serve a fake demo .exe when GITHUB_REPO is configured in production.
       try {
         bundle = await this.fetchGitHubBundle();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        console.warn(
-          `[releases] GitHub release fetch failed for "${this.config.githubRepo}" (${msg}). Falling back to signed demo bundle temporarily.`
+        throw new ReleaseUnavailableError(
+          `Official GitHub release for "${this.config.githubRepo}" is not available yet (${msg}).`
         );
-        bundle = this.buildDemoBundle();
-        ttlMs = 30_000;
       }
     } else {
       bundle = this.buildDemoBundle();
@@ -200,7 +204,7 @@ export class ReleaseService {
 
     this.cached = {
       bundle,
-      expiresAt: Date.now() + ttlMs,
+      expiresAt: Date.now() + this.config.releaseCacheTtlMs,
     };
     return bundle;
   }
@@ -210,28 +214,54 @@ export class ReleaseService {
     arch?: string;
     userAgent?: string;
   }) {
-    const bundle = await this.getSignedManifest();
     const recommendation = detectRecommendedPlatform(clientInfo);
-    const recommendedArtifact =
-      bundle.manifest.artifacts[recommendation.platformKey] ??
-      Object.values(bundle.manifest.artifacts)[0];
+    try {
+      const bundle = await this.getSignedManifest();
+      const recommendedArtifact =
+        bundle.manifest.artifacts[recommendation.platformKey] ??
+        Object.values(bundle.manifest.artifacts)[0];
 
-    return {
-      version: bundle.manifest.version,
-      releasedAt: bundle.manifest.releasedAt,
-      notes: bundle.manifest.notes,
-      source: bundle.source,
-      recommended: {
-        ...recommendation,
-        artifact: recommendedArtifact,
-        downloadUrl: `/api/releases/download/${recommendation.platformKey}`,
-      },
-      artifacts: Object.values(bundle.manifest.artifacts).map((artifact) => ({
-        ...artifact,
-        downloadUrl: `/api/releases/download/${artifact.platform}`,
-      })),
-      publicKeyPem: this.config.updaterPublicKeyPem,
-    };
+      return {
+        status: "ready" as const,
+        version: bundle.manifest.version,
+        releasedAt: bundle.manifest.releasedAt,
+        notes: bundle.manifest.notes,
+        source: bundle.source,
+        githubReleasesUrl: this.config.githubRepo
+          ? `https://github.com/${this.config.githubRepo}/releases/latest`
+          : undefined,
+        recommended: {
+          ...recommendation,
+          artifact: recommendedArtifact,
+          downloadUrl: `/api/releases/download/${recommendedArtifact.platform}`,
+        },
+        artifacts: Object.values(bundle.manifest.artifacts).map((artifact) => ({
+          ...artifact,
+          downloadUrl: `/api/releases/download/${artifact.platform}`,
+        })),
+        publicKeyPem: this.config.updaterPublicKeyPem,
+      };
+    } catch (err) {
+      if (err instanceof ReleaseUnavailableError && this.config.githubRepo) {
+        return {
+          status: "building" as const,
+          version: null,
+          releasedAt: null,
+          notes:
+            "Os instaladores oficiais estão sendo compilados e assinados no GitHub Actions. Esta página atualiza automaticamente assim que o build terminar.",
+          source: "github" as const,
+          githubReleasesUrl: `https://github.com/${this.config.githubRepo}/releases`,
+          recommended: {
+            ...recommendation,
+            artifact: null,
+            downloadUrl: null,
+          },
+          artifacts: [],
+          publicKeyPem: this.config.updaterPublicKeyPem,
+        };
+      }
+      throw err;
+    }
   }
 
   async getDownloadTarget(

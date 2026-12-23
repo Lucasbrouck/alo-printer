@@ -19,6 +19,9 @@ import {
 const MATRIZ_TOKEN = "demo-admin-matriz";
 const FILIAL_TOKEN = "demo-admin-filial";
 
+// Only used when a headless CI runner has zero OS printers installed
+process.env.ALO_PRINTER_MOCK_PRINTERS ??= "Virtual-Thermal-Label-60x40";
+
 async function waitFor<T>(
   check: () => Promise<T | null | false | undefined> | T | null | false | undefined,
   timeoutMs = 10_000,
@@ -120,12 +123,18 @@ async function createPairedTestSetup(
     updater
   );
 
-  await agent.start();
-  await waitFor(() => connected);
-  await waitFor(() => {
-    const a = broker.store.getAgent(poll.credentials.agentId);
-    return a && a.printers.length > 0 ? a : null;
-  });
+  try {
+    await agent.start();
+    await waitFor(() => connected);
+    await waitFor(() => {
+      const a = broker.store.getAgent(poll.credentials.agentId);
+      return a && a.printers.length > 0 ? a : null;
+    });
+  } catch (err) {
+    await agent.stop().catch(() => undefined);
+    await broker.close().catch(() => undefined);
+    throw err;
+  }
 
   return {
     broker,
