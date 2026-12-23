@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": [
+      "resources/SumatraPDF-3.4.6-32.exe"
+    ]
+  }
+}

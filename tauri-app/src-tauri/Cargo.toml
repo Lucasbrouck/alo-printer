@@ -1,0 +1,44 @@
+[package]
+name = "alo-printer"
+version = "0.4.0"
+description = "Alô Printer — Impressão direta de etiquetas (Tauri v2 + Rust)"
+authors = ["Alô Printer"]
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-autostart = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-opener = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "fs"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ed25519-dalek = { version = "2", features = ["pkcs8"] }
+base64 = "0.22"
+sha2 = "0.10"
+hex = "0.4"
+semver = "1"
+uuid = { version = "1", features = ["v4"] }
+chrono = "0.4"
+dirs = "6"
+rand = "0.8"
+hostname = "0.4"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

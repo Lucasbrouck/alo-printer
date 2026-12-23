@@ -4,7 +4,8 @@ import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const assetsDir = path.resolve(__dirname, "../desktop/assets");
+const tauriIconsDir = path.resolve(__dirname, "../tauri-app/src-tauri/icons");
+const tauriUiDir = path.resolve(__dirname, "../tauri-app/ui");
 
 function makeCrcTable() {
   const table = new Uint32Array(256);
@@ -160,16 +161,21 @@ function wrapPngAsIco(pngBuf, size) {
   return Buffer.concat([header, entry, pngBuf]);
 }
 
-await fs.mkdir(assetsDir, { recursive: true });
+await fs.mkdir(tauriIconsDir, { recursive: true });
+await fs.mkdir(tauriUiDir, { recursive: true });
 const icon512 = renderPrinterIconPng(512);
 const icon256 = renderPrinterIconPng(256);
-const tray32 = renderPrinterIconPng(32);
+const icon128 = renderPrinterIconPng(128);
+const icon32 = renderPrinterIconPng(32);
 const iconIco = wrapPngAsIco(icon256, 256);
 
-await fs.writeFile(path.join(assetsDir, "icon.png"), icon512);
-await fs.writeFile(path.join(assetsDir, "tray.png"), tray32);
-await fs.writeFile(path.join(assetsDir, "icon.ico"), iconIco);
+await fs.writeFile(path.join(tauriIconsDir, "icon.png"), icon512);
+await fs.writeFile(path.join(tauriIconsDir, "128x128@2x.png"), icon256);
+await fs.writeFile(path.join(tauriIconsDir, "128x128.png"), icon128);
+await fs.writeFile(path.join(tauriIconsDir, "32x32.png"), icon32);
+await fs.writeFile(path.join(tauriIconsDir, "icon.ico"), iconIco);
+await fs.writeFile(path.join(tauriUiDir, "icon.png"), icon128);
 
 console.log(
-  `[icons] Generated icon.png 512x512 (${icon512.length}B), tray.png (${tray32.length}B), icon.ico (${iconIco.length}B)`
+  `[icons] Generated Tauri icons (icon.png 512px, 128x128@2x.png, 128x128.png, 32x32.png, icon.ico) + ui/icon.png`
 );

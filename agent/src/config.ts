@@ -39,7 +39,7 @@ export function loadAgentConfig(overrides: Partial<AgentConfig> = {}): AgentConf
       path.join(os.homedir(), ".alo-printer"),
     dryRun: dryRunEnv === "1" || dryRunEnv === "true",
     hostname: process.env.ALO_PRINTER_HOSTNAME ?? os.hostname(),
-    version: "0.3.0",
+    version: "0.4.0",
     printerRefreshIntervalMs: 60_000,
     heartbeatIntervalMs: 25_000,
     maxPdfBytes: 10 * 1024 * 1024,

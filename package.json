@@ -1,13 +1,12 @@
 {
   "name": "alo-printer",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
-  "description": "Alô Printer — Secure Cloud Print Broker, Friendly Desktop App & SaaS Console",
+  "description": "Alô Printer — Secure Cloud Print Broker, Tauri v2 Desktop App & SaaS Console",
   "workspaces": [
     "shared",
     "broker",
-    "agent",
-    "desktop"
+    "agent"
   ],
   "scripts": {
     "build": "npm run build --workspace=shared && npm run build --workspace=broker && npm run build --workspace=agent",
@@ -18,7 +17,6 @@
     "keys:updater": "node scripts/generate-updater-keys.mjs",
     "bundle:agent": "node scripts/build-agent-bundle.mjs",
     "icons:generate": "node scripts/generate-icons.mjs",
-    "dev:desktop": "npm run build --workspace=desktop && npx electron desktop/dist/main.cjs",
     "test": "tsx --test tests/e2e.test.ts"
   },
   "devDependencies": {

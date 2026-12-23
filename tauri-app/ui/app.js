@@ -1,4 +1,5 @@
-const api = window.aloPrinter;
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
 
 const els = {
   hostText: document.getElementById("hostText"),
@@ -92,7 +93,6 @@ function renderPrinterSelector(printers, selectedLabelPrinter) {
     ),
   ];
 
-  // Keep saved printer visible even if momentarily unplugged
   if (
     selectedLabelPrinter &&
     !printers.some((p) => p.name === selectedLabelPrinter)
@@ -163,7 +163,7 @@ function renderUpdate(updateStatus, version) {
 
 function render(state) {
   els.hostText.textContent = state.hostname || "Este computador";
-  els.versionPill.textContent = `v${state.version || "0.3.0"}`;
+  els.versionPill.textContent = `v${state.version || "0.4.0"}`;
   currentPairExpiresAt = state.pairExpiresAt || null;
 
   if (state.phase === "connecting") {
@@ -201,7 +201,6 @@ function render(state) {
     return;
   }
 
-  // revoked or error
   els.errorTitle.textContent =
     state.phase === "revoked"
       ? "Computador desconectado"
@@ -212,7 +211,7 @@ function render(state) {
 }
 
 els.copyCodeBtn.addEventListener("click", async () => {
-  const ok = await api.copyPairingCode();
+  const ok = await invoke("copy_code");
   if (ok) {
     els.copyCodeBtn.textContent = "Código copiado! ✓";
     setTimeout(() => {
@@ -221,13 +220,13 @@ els.copyCodeBtn.addEventListener("click", async () => {
   }
 });
 
-els.minimizeTrayBtn.addEventListener("click", () => api.minimizeToTray());
-els.openSitePairBtn.addEventListener("click", () => api.openDashboard());
-els.openSiteConnectedBtn.addEventListener("click", () => api.openDashboard());
+els.minimizeTrayBtn.addEventListener("click", () => invoke("minimize_to_tray"));
+els.openSitePairBtn.addEventListener("click", () => invoke("open_dashboard"));
+els.openSiteConnectedBtn.addEventListener("click", () => invoke("open_dashboard"));
 
 els.labelPrinterSelect.addEventListener("change", async () => {
   const chosen = els.labelPrinterSelect.value || null;
-  await api.setLabelPrinter(chosen);
+  await invoke("set_label_printer", { printerName: chosen });
   flashSavedPill();
   els.testPrintMsg.textContent = chosen
     ? `Impressora padrão definida: ${chosen}. Clique em "Imprimir etiqueta de teste" para confirmar.`
@@ -237,7 +236,7 @@ els.labelPrinterSelect.addEventListener("change", async () => {
 els.printTestBtn.addEventListener("click", async () => {
   els.printTestBtn.disabled = true;
   els.printTestBtn.textContent = "Imprimindo...";
-  const res = await api.printTestLabel();
+  const res = await invoke("print_test_label");
   if (res.ok) {
     els.testPrintMsg.textContent = "✅ Etiqueta de teste enviada! Confira se saiu certinha.";
   } else {
@@ -249,19 +248,19 @@ els.printTestBtn.addEventListener("click", async () => {
 
 els.refreshPrintersBtn.addEventListener("click", async () => {
   els.refreshPrintersBtn.textContent = "Atualizando...";
-  await api.refreshPrinters();
+  await invoke("refresh_printers");
   setTimeout(() => {
     els.refreshPrintersBtn.textContent = "Atualizar lista";
   }, 800);
 });
 
 els.autoStartToggle.addEventListener("change", async () => {
-  await api.setAutoStart(els.autoStartToggle.checked);
+  await invoke("set_auto_start", { enabled: els.autoStartToggle.checked });
 });
 
-els.checkUpdateBtn.addEventListener("click", () => api.checkUpdate());
-els.restartNowBtn.addEventListener("click", () => api.restartNow());
-els.newCodeBtn.addEventListener("click", () => api.requestNewCode());
+els.checkUpdateBtn.addEventListener("click", () => invoke("check_update"));
+els.restartNowBtn.addEventListener("click", () => invoke("restart_now"));
+els.newCodeBtn.addEventListener("click", () => invoke("request_new_code"));
 
 els.unpairBtn.addEventListener("click", () => {
   els.unpairModal.classList.remove("hidden");
@@ -271,9 +270,11 @@ els.cancelUnpairBtn.addEventListener("click", () => {
 });
 els.confirmUnpairBtn.addEventListener("click", async () => {
   els.unpairModal.classList.add("hidden");
-  await api.unpairDevice();
+  await invoke("unpair_device");
 });
 
-api.onStateChange(render);
-api.getState().then(render);
+listen("alo:state", (event) => {
+  render(event.payload);
+});
+invoke("get_state").then(render);
 setInterval(formatPairCountdown, 1000);

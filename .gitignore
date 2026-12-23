@@ -1,8 +1,10 @@
 node_modules/
 dist/
 dist-release/
-desktop/stage/
 release-artifacts/
+tauri-app/src-tauri/target/
+tauri-app/src-tauri/gen/
+tauri-app/src-tauri/resources/
 .env
 .env.*
 .alo-printer-data/

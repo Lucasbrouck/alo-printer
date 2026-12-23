@@ -1,7 +1,7 @@
 # Especificação Técnica & UX — Alô Printer (Guia de Implementação)
 
 > **Público-alvo:** Pedrito / Time de Engenharia (Frontend, Backend, Desktop & Infra)  
-> **Versão de referência:** `v0.3.0`  
+> **Versão de referência:** `v0.4.0` (**Tauri v2 + Rust nativo — zero Electron**)  
 > **Repositório funcional:** https://github.com/Lucasbrouck/alo-printer  
 > **Demo ao vivo (Broker + Console):** https://broker-production-8b375b1c.up.railway.app  
 > **Releases assinadas (Windows, macOS, Linux):** https://github.com/Lucasbrouck/alo-printer/releases/latest
@@ -306,31 +306,28 @@ CREATE INDEX idx_audit_tenant_created ON print_audit_logs (tenant_id, created_at
 
 ---
 
-## 6. Especificação Técnica do App Desktop
+## 6. Especificação Técnica do App Desktop (**Tauri v2 + Rust Nativo**)
 
-### 6.1 Segurança (Hardening Electron)
-- `nodeIntegration: false`
-- `contextIsolation: true`
-- `sandbox: true`
-- `webSecurity: true`
-- CSP restritivo no HTML: `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none';`
-- Bloquear `will-navigate` e `setWindowOpenHandler(() => ({ action: "deny" }))`.
-- Comunicação UI ↔ Main **exclusivamente** via `contextBridge` (IPC explícito em `preload.ts`).
-- `app.requestSingleInstanceLock()` (clicar no atalho novamente apenas foca a janela existente).
-
-> [!TIP]
-> **Evolução futura opcional:** o shell Electron atual pesa ~90 MB (mas entrega tudo pronto em TypeScript). Se quiserem reduzir o instalador para **~8 MB / ~25 MB de RAM**, é possível trocar apenas o shell desktop por **Tauri (Rust)** mantendo 100% do mesmo Backend, protocolo WebSocket e manifesto Ed25519.
+### 6.1 Por que Tauri v2 (Rust) — já migrado na `v0.4.0`
+- **Instalador ultra-leve:** ~8–12 MB (vs ~91 MB no Electron) e **~25 MB de RAM** em segundo plano.
+- **Zero janela preta de terminal:** `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` + `CREATE_NO_WINDOW` (`0x08000000`) em comandos Windows.
+- **Segurança máxima por padrão:**
+  - Sem Node.js no desktop; comunicação UI ↔ Rust via `window.__TAURI__.core.invoke` + capability mínima (`tauri-app/src-tauri/capabilities/default.json`).
+  - CSP restritivo: `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'`.
+  - `tauri-plugin-single-instance` (clicar no atalho novamente apenas foca a janela existente).
+  - `tauri-plugin-autostart` com `["--hidden"]` (abre silenciosamente perto do relógio ao ligar o PC).
+  - `tauri-plugin-opener` (abre links externos no navegador padrão do SO).
 
 ### 6.2 Armazenamento local
-- **Sensíveis** (`agentId`, `tenantId`, `label`, `accessToken`, `refreshToken`): cofre nativo do SO:
-  - Windows: **DPAPI** (`ProtectedData.Protect`, escopo `CurrentUser`, passando segredo via **`stdin`**, nunca em argumentos de CLI).
-  - macOS: **Keychain** (`/usr/bin/security`).
-  - Linux: **`secret-tool`** (`libsecret`) com fallback `0600`.
+- **Sensíveis** (`agentId`, `tenantId`, `label`, `accessToken`, `refreshToken`): cofre nativo do SO via crate `keyring`:
+  - Windows: **DPAPI / Windows Credential Manager** (`windows-native`).
+  - macOS: **Keychain** (`apple-native`).
+  - Linux: **`secret-tool`** (`libsecret` via `stdin`) com fallback `0600`.
 - **Não sensíveis** (`selectedLabelPrinter`, `autoStartEnabled`): `<dataDir>/settings.json`.
 
 ### 6.3 Motor de impressão silenciosa cross-platform
-- **Windows:** `pdf-to-printer` empacotando `SumatraPDF-3.4.6-32.exe` em `win.extraResources`. Resolver o caminho via `path.join(process.resourcesPath, "SumatraPDF-3.4.6-32.exe")` com flag `scale: "noscale"` e `silent: true`.
-- **macOS / Linux:** CUPS nativo via `execFile("lp", ["-d", printerName, "-n", String(copies), "-o", "fit-to-page=false", pdfPath])`.
+- **Windows:** `SumatraPDF-3.4.6-32.exe` empacotado em `resources/SumatraPDF-3.4.6-32.exe` via `tauri.windows.conf.json`. Resolvido em `resource_dir`, invocado com `CREATE_NO_WINDOW`, `-print-to <printer> -silent -print-settings noscale,<copies>x`.
+- **macOS / Linux:** CUPS nativo via `Command::new("lp").args(["-d", printer, "-n", &copies, "-o", "fit-to-page=false", pdf_path])`.
 - **Defesas obrigatórias antes de imprimir:**
   1. Match exato de `printerName` contra a lista real retornada pelo SO (anti-*command/flag injection*).
   2. Nunca concatenar strings em shell — usar sempre array de argumentos (`execFile`).
@@ -355,15 +352,14 @@ CREATE INDEX idx_audit_tenant_created ON print_audit_logs (tenant_id, created_at
 ## 7. Pipeline CI/CD, GitHub Releases & Code Signing
 
 ### 7.1 Workflow multiplataforma (`.github/workflows/release-agent.yml`)
-Disparado por tag `git tag v0.4.0 && git push origin v0.4.0`:
-1. **`verify` (gate obrigatório):** `npm ci` → `npm run build` → `npm run build --workspace=desktop` → `npm test` (com `ALO_PRINTER_DRY_RUN=1` + `ALO_PRINTER_MOCK_PRINTERS`).
+Disparado por tag `git tag v0.5.0 && git push origin v0.5.0`:
+1. **`verify` (gate obrigatório):** `npm ci` → `npm run build` → `npm test` (14 testes Node E2E) → `cargo test` (testes unitários Rust de Ed25519, SemVer e PDF).
 2. **`build-installers` (matriz paralela):**
-   - `windows-latest` → `alo-printer-setup-win32-x64.exe` (NSIS sem Admin + `SumatraPDF`)
-   - `macos-15-intel` → `alo-printer-darwin-arm64.dmg` (cross-package Apple Silicon) e `alo-printer-darwin-x64.dmg` (Intel)
+   - `windows-latest` → `alo-printer-setup-win32-x64.exe` (NSIS `currentUser` sem Admin + `SumatraPDF`)
+   - `macos-15-intel` → `alo-printer-darwin-arm64.dmg` (`aarch64-apple-darwin`) e `alo-printer-darwin-x64.dmg` (`x86_64-apple-darwin`)
    - `ubuntu-latest` → `alo-printer-linux-x64.AppImage`
-   - *Nota importante de monorepo:* o `electron-builder` deve rodar sobre um diretório limpo (`desktop/stage/`) **sem `dependencies`**, caso contrário ele tenta rodar `npm install` dentro do workspace e apaga o próprio `app-builder-bin`.
-   - *Nota importante de ícones:* `desktop/assets/icon.png` precisa ser **≥ 512×512** para o build do `.dmg` do macOS.
-   - *Nota importante do `Dockerfile`:* usar `npm ci --workspace=shared --workspace=broker --include-workspace-root` no stage `builder` (para ter `tsc` sem instalar o Electron) e `npm ci --omit=dev --workspace=shared --workspace=broker` no stage `runner`.
+   - *Nota importante:* ícones nativos (incluindo `.icns` do macOS) são gerados no CI via `npx @tauri-apps/cli@2 icon tauri-app/src-tauri/icons/icon.png`.
+   - *Nota importante do `Dockerfile`:* usar `npm ci --workspace=shared --workspace=broker --include-workspace-root` no stage `builder` e `npm ci --omit=dev --workspace=shared --workspace=broker` no stage `runner`.
 3. **`publish-release`:** gera `manifest.json` com `SHA-256` e tamanho de cada artefato, assina com `${{ secrets.UPDATER_ED25519_PRIVATE_KEY }}` (`manifest.json.sig`) e publica no GitHub Releases.
 
 ### 7.2 Assinatura de código em produção (reduz atrito de instalação a zero)
@@ -426,11 +422,15 @@ A suíte automatizada deve validar **todos** os cenários abaixo (em modo `dryRu
 | Cofre do SO | `agent/src/vault.ts` | Windows DPAPI (`stdin`), macOS Keychain, Linux `secret-tool` |
 | Impressão Silenciosa | `agent/src/printers.ts` | Allowlist OS, `SumatraPDF` (`extraResources`), CUPS `lp` |
 | Auto-Updater | `agent/src/updater.ts` | Staging + revalidação Ed25519/SHA-256 no boot + rollback |
-| App Desktop (Main) | `desktop/src/main.ts` | Janela Electron hardened, System Tray, auto-start `--hidden`, IPC |
-| Preload Seguro | `desktop/src/preload.ts` | `contextBridge` minimalista |
-| Interface Amigável | `desktop/renderer/` | Telas de pareamento, impressora padrão, teste, segundo plano |
-| Etiqueta de Teste Local | `desktop/src/testLabel.ts` | PDF `60×40mm` zero-dependency (funciona offline) |
-| CI/CD Releases | `.github/workflows/release-agent.yml` | Verify + Build 4 plataformas + Ed25519 + GitHub Release |
+| App Desktop (Tauri Main) | `tauri-app/src-tauri/src/main.rs` | Janela Tauri v2, System Tray, autostart `--hidden`, 12 comandos IPC |
+| Core Agente (Rust) | `tauri-app/src-tauri/src/agent.rs` | Device Flow, WS outbound (`rustls`), backoff+jitter, jobs, preferências |
+| Cofre do SO (Rust) | `tauri-app/src-tauri/src/vault.rs` | `keyring` (Windows DPAPI, macOS Keychain) + Linux `secret-tool` |
+| Impressão & Etiqueta Teste | `tauri-app/src-tauri/src/printers.rs` | Allowlist OS, `SumatraPDF`, CUPS `lp`, PDF `60×40mm` zero-dep |
+| Auto-Updater (Rust) | `tauri-app/src-tauri/src/updater.rs` | Ed25519 (`ed25519-dalek`) + SHA-256 + staging + rollback |
+| Config & Settings | `tauri-app/src-tauri/src/config.rs` | URL/chave pública pinadas + `settings.json` |
+| Interface Amigável | `tauri-app/ui/` | Telas de pareamento, impressora padrão, teste, segundo plano |
+| Config Tauri & Windows | `tauri-app/src-tauri/tauri.conf.json` | CSP restrito, NSIS `currentUser` (`PortugueseBR`), `resources` |
+| CI/CD Releases | `.github/workflows/release-agent.yml` | Verify (Node + `cargo test`) + Build 4 OS + Ed25519 + GitHub Release |
 | Assinador de Manifesto | `scripts/sign-manifest.mjs` | Gera `manifest.json` + `manifest.json.sig` |
-| Gerador de Ícones | `scripts/generate-icons.mjs` | Gera `icon.png` (512×512), `tray.png` (32×32) e `icon.ico` |
+| Gerador de Ícones | `scripts/generate-icons.mjs` | Gera ícones Tauri (`icon.png` 512px, `128px`, `32px`, `icon.ico`) |
 | Testes E2E & Segurança | `tests/e2e.test.ts` | 14 testes automatizados cobrindo todo o fluxo |
