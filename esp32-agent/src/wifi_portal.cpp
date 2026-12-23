@@ -6,6 +6,8 @@
 #include <DNSServer.h>
 #include <WebServer.h>
 #include <WiFi.h>
+#include <algorithm>
+#include <vector>
 
 enum class PortalState {
   IDLE,
@@ -40,6 +42,9 @@ static constexpr uint32_t CONNECT_DELAY_MS = 1500;
 static constexpr uint32_t DONE_GRACE_MS = 8000;
 static constexpr uint32_t PAIR_RETRY_MS = 4000;
 
+// Official Alô Chefia wordmark (from alochefia-brain/projetos/alo-wrapped-2026/assets-brand/logos/alo-chefia-preto.svg)
+static const char ALO_LOGO_SVG[] = R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="125" height="21" fill="none" viewBox="0 0 143 24" aria-label="Alô Chefia"><path fill="#0a0a0a" d="M26.73 19.633V2.23c0-.91-.44-1.496-1.526-1.496-1.174 0-4.461.85-4.461 1.79 0 .587.381.675 1.057 1.174.44.323.704.704.704 1.584v14.351c0 1.174-1.468 1.233-1.468 2.143 0 .704.587.88 1.526.88h4.11c.938 0 1.555-.176 1.555-.88 0-.91-1.497-.969-1.497-2.143m-8.27-.528L13.148 4.021c-.41-1.262-.94-1.79-2.318-1.79-1.703 0-2.113.557-2.73 2.172L2.23 19.368C1.76 20.69 0 20.513 0 21.687c0 .617.44.97 1.32.97h3.61c.969 0 1.35-.294 1.35-.881 0-1.028-1.82-.91-1.82-1.937 0-.117.03-.235.059-.382l.997-2.553h7.572l.822 2.524c.498 1.437-1.321 1.027-1.321 2.26 0 .616.44.968 1.438.968h4.871c1.028 0 1.41-.44 1.41-.939 0-1.262-1.087-.587-1.85-2.612zM6.31 14.85l3.14-8.07c.059-.236.264-.206.352.029l2.612 8.041zm31.861-7.279c-4.55 0-8.247 3.229-8.276 8.012.03 4.578 3.405 7.513 8.012 7.513s8.217-3.257 8.217-8.012c0-4.754-3.522-7.513-7.953-7.513M38.7 21.13c-2.818 0-4.256-4.403-4.256-7.63 0-2.436.969-3.991 2.875-3.991 2.818 0 4.256 4.402 4.256 7.571 0 2.495-1.027 4.05-2.876 4.05M33.358 6.574c.499 0 .88-.294 1.291-.587l3.492-2.29 3.522 2.29c.382.293.793.587 1.291.587.529 0 .851-.382.851-.851 0-.44-.381-.85-.733-1.232l-2.524-2.847c-.85-.94-1.468-1.41-2.407-1.41s-1.555.47-2.406 1.41L33.211 4.49c-.323.381-.704.792-.704 1.232 0 .47.324.85.851.85M66.84 17.843c-.264 0-.499.117-.792.41-.94.97-1.937 1.585-3.61 1.585-2.758 0-4.724-2.612-4.724-6.222 0-2.201.968-4.196 2.905-4.196 1.38 0 1.878.762 2.377 1.643.645 1.086 1.174 2.377 2.7 2.377 1.174 0 1.79-.94 1.79-1.85 0-1.966-2.612-4.049-6.046-4.049-4.343 0-7.806 3.14-7.806 8.041 0 4.226 2.876 7.484 7.895 7.484 3.315 0 5.193-1.878 5.84-3.375.117-.324.235-.646.235-1.028 0-.44-.323-.822-.763-.822zm67.639 1.556v-5.37c-.03-4.168-1.702-6.487-6.251-6.487-4.255 0-6.545 2.113-6.545 3.757 0 1.115.793 1.73 1.703 1.73.997 0 1.584-.586 2.025-1.789.558-1.232 1.408-2.113 2.699-2.113 1.409 0 1.938.94 1.938 2.025 0 1.232-.529 1.908-2.495 2.729-3.17 1.438-6.427 2.406-6.427 5.429 0 1.966 1.438 3.785 4.167 3.785 2.583 0 4.109-.968 5.195-2.788h.147v.352c0 1.32 1.086 2.436 2.905 2.436 1.496 0 2.435-.587 2.435-1.32 0-1.203-1.496-.529-1.496-2.377m-4.138-2.847c0 2.583-1.526 3.785-3.111 3.785-1.144 0-1.966-.703-1.966-1.849 0-1.203.88-1.995 2.846-2.758l2.231-.88zm-29.095-3.404c0-3.022-2.2-5.546-6.221-5.546-4.55 0-7.63 3.345-7.63 7.953s3.11 7.513 7.865 7.513c2.905 0 4.988-1.585 5.78-3.463.118-.323.177-.616.177-.91 0-.528-.323-.85-.734-.85-.293 0-.528.116-.822.41-1.056 1.085-1.995 1.584-3.374 1.584-2.612 0-4.373-1.79-4.755-4.636h7.63c1.438 0 2.084-.617 2.084-2.055m-4.108.44h-5.694c.118-2.435 1.35-4.167 3.11-4.167 1.967 0 2.672 1.468 2.672 3.375 0 .235-.03.587-.088.793m20.839 6.045V9.039c0-.704-.44-1.057-1.291-1.057h-7.836a10.3 10.3 0 0 1-.205-2.143c0-3.169 1.35-4.079 2.847-4.079 1.731 0 2.201 1.086 2.406 2.377.205 1.056.616 1.85 1.937 1.85 1.115 0 1.937-.676 1.937-1.79 0-2.055-2.084-4.197-6.105-4.197-4.02 0-6.72 2.641-6.808 6.896v1.086h-.91c-.704 0-1.086.382-1.086.969 0 .528.323.997.999.997h.939v9.715c0 1.174-1.468 1.202-1.468 2.113 0 .704.616.88 1.526.88h4.138c.91 0 1.526-.176 1.526-.88 0-.91-1.467-.97-1.467-2.143V9.948h4.666v9.685c0 1.174-1.468 1.232-1.468 2.143 0 .704.617.88 1.556.88h4.109c.909 0 1.526-.176 1.526-.88 0-.91-1.468-.97-1.468-2.143m-33.581.03v-4.901c0-4.285-.909-7.19-5.047-7.19-2.23 0-3.785 1.144-4.725 2.73h-.146v-8.1c0-1.028-.264-1.468-1.291-1.468-1.204 0-4.373 1.086-4.373 1.936 0 .617.47.764 1.233 1.233.293.205.557.557.528 1.291v14.468c0 1.174-1.468 1.203-1.468 2.113 0 .704.587.88 1.526.88h4.11c.938 0 1.555-.176 1.555-.88 0-.91-1.497-.969-1.497-2.143l.03-5.048c0-2.2.909-3.874 2.817-3.874 1.702 0 2.494 1.497 2.494 4.403v4.549c0 1.174-1.467 1.203-1.467 2.113 0 .734.617.91 1.526.91h4.109c.939 0 1.555-.176 1.555-.91 0-.91-1.468-.94-1.468-2.113m56.388-15.005V4.64c0-.722-.53-1.075-1.332-1.075h-1.203v3.657h.593V5.731h.53l.978 1.491h.657l-1.043-1.587c.498-.113.82-.417.82-.98zm-1.942.625V4.03h.594c.496 0 .769.176.769.625v.016c0 .401-.256.61-.769.61z"/><path fill="#0a0a0a" d="M139.437 1.914a3.54 3.54 0 0 0-3.561 3.56c0 1.974 1.587 3.53 3.561 3.53s3.561-1.54 3.561-3.546-1.54-3.545-3.561-3.545m0 6.64c-1.717 0-3.065-1.266-3.065-3.08 0-1.812 1.316-3.127 3.065-3.127S142.5 3.662 142.5 5.46s-1.332 3.096-3.063 3.096"/></svg>)SVG";
+
 static String escapeHtml(const String& s) {
   String out;
   out.reserve(s.length() + 16);
@@ -53,6 +58,18 @@ static String escapeHtml(const String& s) {
     else out += c;
   }
   return out;
+}
+
+static const char* signalLabel(int rssi) {
+  if (rssi >= -60) return "Sinal ótimo";
+  if (rssi >= -75) return "Sinal bom";
+  return "Sinal fraco";
+}
+
+static const char* signalClass(int rssi) {
+  if (rssi >= -60) return "sig-hi";
+  if (rssi >= -75) return "sig-mid";
+  return "sig-low";
 }
 
 static const char* portalStateName() {
@@ -110,17 +127,44 @@ static void syncUiFromPortal() {
 }
 
 static void scanNetworksCache() {
+  struct NetEntry {
+    String ssid;
+    int rssi;
+  };
+  std::vector<NetEntry> nets;
+
   int n = WiFi.scanNetworks();
-  String items;
-  for (int i = 0; i < n && i < 12; i++) {
+  for (int i = 0; i < n; i++) {
     String ssid = WiFi.SSID(i);
     if (!ssid.length()) continue;
     int rssi = WiFi.RSSI(i);
-    String esc = escapeHtml(ssid);
-    items += "<button type='button' class='net' data-ssid='" + esc +
-             "'><span>" + esc + "</span><small>" + String(rssi) + " dBm</small></button>";
+
+    bool merged = false;
+    for (auto& existing : nets) {
+      if (existing.ssid == ssid) {
+        if (rssi > existing.rssi) existing.rssi = rssi;
+        merged = true;
+        break;
+      }
+    }
+    if (!merged) {
+      nets.push_back({ssid, rssi});
+    }
   }
   WiFi.scanDelete();
+
+  std::sort(nets.begin(), nets.end(), [](const NetEntry& a, const NetEntry& b) {
+    return a.rssi > b.rssi;
+  });
+
+  String items;
+  size_t limit = min(nets.size(), static_cast<size_t>(10));
+  for (size_t i = 0; i < limit; i++) {
+    String esc = escapeHtml(nets[i].ssid);
+    items += "<button type='button' class='net' data-ssid='" + esc +
+             "'><span>" + esc + "</span><small class='" + signalClass(nets[i].rssi) +
+             "'>" + signalLabel(nets[i].rssi) + "</small></button>";
+  }
   cachedNetworksHtml = items;
 }
 
@@ -132,7 +176,7 @@ static void startWifiBeginNow() {
     return;
   }
 
-  portalUserCode = activeCfg->setupCode;
+  portalUserCode = getFactoryClaimCode();
   portalDeviceCode = "";
   portalWifiIp = "";
   connectStartMs = millis();
@@ -160,57 +204,86 @@ static void handleRoot() {
 
   String html = R"HTML(<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Alô Printer — Configurar</title>
+<title>Alô Chefia Printer — Configurar</title>
 <style>
+:root{
+  --cream:#fff7d7;--yellow:#ffe88e;--green:#71d03e;--est-bg:#d9fdd3;--est-ink:#004517;
+  --ink:#0a0a0a;--muted:#525252;--red:#d93636;--amber:#ffb81f;
+}
 *{box-sizing:border-box}
-body{margin:0;padding:16px;font-family:-apple-system,Segoe UI,Roboto,sans-serif;background:#0a0f1c;color:#f1f5f9}
-.card{max-width:420px;margin:0 auto;background:#111827;border:1px solid #1f2937;border-radius:16px;padding:22px;box-shadow:0 12px 32px rgba(0,0,0,.4)}
-.brand{display:flex;align-items:center;gap:10px;margin-bottom:4px}
-.logo{width:34px;height:34px;border-radius:9px;background:#22c55e;color:#052e16;font-weight:800;display:flex;align-items:center;justify-content:center;font-size:.9rem}
-h1{font-size:1.2rem;margin:0}
-.sub{color:#94a3b8;font-size:.84rem;margin:4px 0 14px;line-height:1.4}
+body{margin:0;padding:16px;font-family:'DM Sans',system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;background:var(--cream);color:var(--ink)}
+.shell{max-width:420px;margin:0 auto;background:#fff;border:2px solid var(--ink);border-radius:18px;box-shadow:4px 4px 0 var(--ink);overflow:hidden}
+.topbar{background:var(--yellow);border-bottom:2px solid var(--ink);padding:14px 18px;display:flex;align-items:center;justify-content:space-between;gap:10px}
+.tag{background:var(--ink);color:var(--yellow);font-size:.68rem;font-weight:800;letter-spacing:.1em;padding:4px 9px;border-radius:999px;text-transform:uppercase}
+.body{padding:18px}
+h2{font-family:Georgia,'Times New Roman',serif;font-size:1.35rem;margin:0 0 4px;line-height:1.15}
+.sub{color:var(--muted);font-size:.86rem;margin:0 0 14px;line-height:1.4}
 .hidden{display:none!important}
-.code-card{background:#052e16;border:2px solid #22c55e;border-radius:12px;padding:14px 12px;text-align:center;margin-bottom:16px}
-.code-label{font-size:.76rem;text-transform:uppercase;letter-spacing:.08em;color:#86efac;margin:0 0 4px}
-.code-val{font-size:2.05rem;font-weight:800;letter-spacing:.14em;color:#dcfce7;font-family:monospace;margin:2px 0 10px}
-.copy-mini{border:1px solid #22c55e;background:#064e3b;color:#dcfce7;border-radius:8px;padding:7px 14px;font-size:.85rem;font-weight:600;cursor:pointer}
-label{display:block;font-size:.8rem;color:#cbd5e1;margin:10px 0 4px}
-input,select{width:100%;padding:12px;border-radius:10px;border:1px solid #334155;background:#0f172a;color:#f8fafc;font-size:1rem}
-.btn{width:100%;margin-top:16px;padding:13px;border:0;border-radius:10px;background:#22c55e;color:#052e16;font-weight:700;font-size:1rem;cursor:pointer}
-.btn.sec{background:#1e293b;color:#e2e8f0;border:1px solid #334155;margin-top:10px}
-.nets{display:flex;flex-direction:column;gap:6px;margin-bottom:8px;max-height:150px;overflow-y:auto}
-.net{display:flex;justify-content:space-between;align-items:center;background:#1e293b;border:1px solid #334155;color:#f8fafc;padding:9px 12px;border-radius:9px;font-size:.9rem;cursor:pointer;text-align:left}
-.net small{color:#94a3b8}
-details{margin-top:14px;border:1px solid #1f2937;border-radius:10px;padding:8px 12px;background:#0f172a}
-summary{color:#94a3b8;font-size:.82rem;cursor:pointer}
-.center{text-align:center;padding:8px 0}
-.pulse{display:inline-block;width:8px;height:8px;border-radius:50%;background:#22c55e;margin-right:6px;animation:blink 1.2s infinite}
-@keyframes blink{50%{opacity:.25}}
-.check{width:56px;height:56px;border-radius:50%;background:#052e16;border:2px solid #22c55e;color:#4ade80;font-size:2rem;line-height:52px;margin:8px auto 14px}
-.err-box{background:#450a0a;border:1px solid #ef4444;color:#fecaca;border-radius:10px;padding:12px;margin:12px 0;font-size:.9rem}
-.steps{text-align:left;background:#0f172a;border:1px solid #1f2937;border-radius:10px;padding:12px 14px;font-size:.86rem;line-height:1.5;color:#cbd5e1;margin:12px 0}
-.status-pill{display:inline-block;background:#1e293b;border:1px solid #334155;border-radius:999px;padding:6px 12px;font-size:.8rem;color:#93c5fd;margin-top:8px}
-.hint{color:#94a3b8;font-size:.82rem;margin-top:10px;line-height:1.4}
-</style></head><body><div class="card">
-<div class="brand"><div class="logo">AP</div><h1>Alô Printer</h1></div>
-<p class="sub">Impressora dedicada — configure uma única vez.</p>
+.code-card{background:var(--est-bg);border:2px solid var(--ink);border-radius:14px;box-shadow:3px 3px 0 var(--ink);padding:14px 12px;text-align:center;margin-bottom:16px}
+.code-label{font-size:.72rem;font-weight:800;text-transform:uppercase;letter-spacing:.08em;color:var(--est-ink);margin:0 0 4px}
+.code-val{font-size:2.1rem;font-weight:800;letter-spacing:.14em;color:var(--est-ink);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;margin:2px 0 10px}
+.copy-btn{background:var(--yellow);color:var(--ink);border:2px solid var(--ink);border-radius:9px;box-shadow:2px 2px 0 var(--ink);padding:7px 14px;font-size:.84rem;font-weight:700;cursor:pointer}
+.copy-btn:active{transform:translate(2px,2px);box-shadow:0 0 0 var(--ink)}
+.net-head{display:flex;align-items:center;justify-content:space-between;margin:6px 0 6px}
+.net-head span{font-size:.78rem;font-weight:700;color:var(--ink)}
+.scan-btn{background:transparent;border:1.5px solid var(--ink);border-radius:7px;padding:3px 8px;font-size:.74rem;font-weight:700;color:var(--ink);cursor:pointer}
+.nets{display:flex;flex-direction:column;gap:6px;margin-bottom:10px;max-height:155px;overflow-y:auto}
+.net{display:flex;justify-content:space-between;align-items:center;background:var(--cream);border:1.5px solid var(--ink);color:var(--ink);padding:9px 12px;border-radius:10px;font-size:.88rem;font-weight:600;cursor:pointer;text-align:left}
+.net:active{background:var(--yellow)}
+.sig-hi{color:var(--est-ink);font-weight:700;font-size:.72rem}
+.sig-mid{color:#665200;font-weight:700;font-size:.72rem}
+.sig-low{color:var(--red);font-weight:700;font-size:.72rem}
+label{display:block;font-size:.8rem;font-weight:700;color:var(--ink);margin:10px 0 4px}
+input,select{width:100%;padding:11px 12px;border-radius:10px;border:2px solid var(--ink);background:#fff;color:var(--ink);font-size:.98rem}
+input:focus,select:focus{outline:none;background:#fffdf2}
+.pw-wrap{position:relative;display:flex;align-items:center}
+.pw-wrap input{padding-right:76px}
+.pw-toggle{position:absolute;right:8px;background:var(--yellow);border:1.5px solid var(--ink);border-radius:7px;padding:4px 9px;font-size:.74rem;font-weight:700;color:var(--ink);cursor:pointer}
+.cta{width:100%;margin-top:16px;padding:13px;border:2px solid var(--ink);border-radius:12px;background:var(--green);color:var(--ink);font-weight:800;font-size:1rem;box-shadow:3px 3px 0 var(--ink);cursor:pointer}
+.cta:active{transform:translate(3px,3px);box-shadow:0 0 0 var(--ink)}
+details{margin-top:14px;border:1.5px solid var(--ink);border-radius:10px;padding:8px 12px;background:var(--cream)}
+summary{color:var(--muted);font-size:.8rem;font-weight:700;cursor:pointer}
+.center{text-align:center;padding:6px 0}
+.steps{text-align:left;background:var(--cream);border:2px solid var(--ink);border-radius:12px;padding:12px 14px;font-size:.86rem;line-height:1.55;color:var(--ink);margin:12px 0}
+.status-pill{display:inline-flex;align-items:center;gap:6px;background:var(--yellow);border:1.5px solid var(--ink);border-radius:999px;padding:6px 12px;font-size:.78rem;font-weight:700;color:var(--ink);margin-top:4px}
+.pulse{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--est-ink);animation:blink 1.1s infinite}
+@keyframes blink{50%{opacity:.2}}
+.check{width:58px;height:58px;border-radius:50%;background:var(--green);border:2px solid var(--ink);box-shadow:3px 3px 0 var(--ink);color:var(--ink);font-size:2rem;line-height:52px;font-weight:800;margin:8px auto 14px}
+.err-box{background:#fff1f2;border:2px solid var(--red);color:#991b1b;border-radius:12px;padding:12px;margin:12px 0;font-size:.9rem;font-weight:600}
+.hint{color:var(--muted);font-size:.8rem;margin-top:10px;line-height:1.4}
+.foot{border-top:1.5px solid #e5e5e5;padding:10px 18px;font-size:.72rem;color:var(--muted);text-align:center;background:#fffdf2}
+</style></head><body><div class="shell">
+<header class="topbar">)HTML";
+
+  html += ALO_LOGO_SVG;
+  html += R"HTML(<span class="tag">Printer</span></header>
+<main class="body">
+<h2>Conectar sua impressora</h2>
+<p class="sub">Impressora dedicada — configure uma única vez e pronto.</p>
 
 <div id="stepWifi">
   <div class="code-card" id="topCodeCard">
     <p class="code-label">Código fixo desta impressora</p>
     <div class="code-val" id="initialCode">)HTML" + (setupCode.length() ? setupCode : "---") + R"HTML(</div>
-    <button type="button" class="copy-mini" id="copyTopBtn">Copiar código</button>
+    <button type="button" class="copy-btn" id="copyTopBtn">Copiar código</button>
   </div>
 
+  <div class="net-head">
+    <span>Redes Wi-Fi próximas</span>
+    <button type="button" class="scan-btn" id="scanBtn">Atualizar redes</button>
+  </div>
   <div class="nets" id="netList">)HTML";
 
   html += cachedNetworksHtml;
   html += R"HTML(</div>
   <form id="wifiForm">
     <label for="ssid">Nome do Wi-Fi da loja</label>
-    <input id="ssid" name="ssid" required autocomplete="off" value=")HTML" + curSsid + R"HTML(">
+    <input id="ssid" name="ssid" required autocomplete="off" placeholder="Toque em uma rede acima" value=")HTML" + curSsid + R"HTML(">
     <label for="pass">Senha do Wi-Fi</label>
-    <input id="pass" name="pass" type="password" placeholder="Digite a senha do Wi-Fi">
+    <div class="pw-wrap">
+      <input id="pass" name="pass" type="password" placeholder="Digite a senha do Wi-Fi">
+      <button type="button" class="pw-toggle" id="pwToggle">Mostrar</button>
+    </div>
     <details>
       <summary>Opções avançadas (opcional)</summary>
       <label for="broker">URL do Broker</label>
@@ -226,19 +299,19 @@ summary{color:#94a3b8;font-size:.82rem;cursor:pointer}
         <option value="continuous" )HTML" + selCont + R"HTML(>Rolo contínuo / Cupom (corte)</option>
       </select>
     </details>
-    <button type="submit" class="btn">Conectar impressora</button>
+    <button type="submit" class="cta">Conectar impressora</button>
   </form>
 </div>
 
 <div id="stepCode" class="center hidden">
   <div class="code-card">
-    <p class="code-label">Código para digitar no Alô Printer</p>
+    <p class="code-label">Código para digitar no Alô Chefia</p>
     <div class="code-val" id="pairCode">)HTML" + (setupCode.length() ? setupCode : "---") + R"HTML(</div>
-    <button type="button" class="copy-mini" id="copyBtn">Copiar código</button>
+    <button type="button" class="copy-btn" id="copyBtn">Copiar código</button>
   </div>
   <div class="steps">
-    <strong>1.</strong> Copie o código acima (se o celular sair deste Wi-Fi, tudo bem — você já tem o código!).<br>
-    <strong>2.</strong> Volte para sua internet, abra o <strong>Alô Printer</strong> e digite este código para vincular a impressora.
+    <strong>1.</strong> Copie o código acima (se o celular voltar pro 4G, tudo bem — você já tem o código!).<br>
+    <strong>2.</strong> Abra o <strong>Alô Chefia</strong> e digite este código para vincular a impressora.
   </div>
   <div class="status-pill"><span class="pulse"></span><span id="liveStatus">Conectando ao Wi-Fi da loja...</span></div>
   <p class="hint">Você pode aprovar o código antes ou depois do aparelho terminar de conectar no Wi-Fi.</p>
@@ -246,21 +319,36 @@ summary{color:#94a3b8;font-size:.82rem;cursor:pointer}
 
 <div id="stepDone" class="center hidden">
   <div class="check">✓</div>
-  <h2 style="margin:0 0 8px;color:#4ade80">Tudo pronto!</h2>
-  <p style="margin:0 0 6px" id="doneLabel">Impressora vinculada com sucesso.</p>
-  <p class="hint">Você já pode fechar esta tela e voltar para o seu Wi-Fi normal. O aparelho vai reiniciar e ficar online automaticamente.</p>
+  <h2 style="color:var(--est-ink);margin-bottom:6px">Tudo pronto!</h2>
+  <p style="margin:0 0 6px;font-weight:700" id="doneLabel">Impressora vinculada com sucesso.</p>
+  <p class="hint">Pode fechar esta tela e voltar para o seu Wi-Fi normal. O aparelho vai reiniciar e ficar online automaticamente.</p>
 </div>
 
 <div id="stepErr" class="center hidden">
   <div class="err-box" id="errText">Não foi possível conectar no Wi-Fi.</div>
-  <button type="button" class="btn" id="retryBtn">Tentar outro Wi-Fi</button>
+  <button type="button" class="cta" id="retryBtn">Tentar outro Wi-Fi</button>
 </div>
+</main>
+<footer class="foot">Alô Chefia Printer · )HTML" ALO_FW_VERSION R"HTML(</footer>
 </div>
 <script>
 const $=id=>document.getElementById(id);
 const show=id=>{['stepWifi','stepCode','stepDone','stepErr'].forEach(k=>$(k).classList.toggle('hidden',k!==id));};
-const hasCode=()=>$('initialCode').textContent.trim()!=='---'&&$('initialCode').textContent.trim()!=='';
-if(!hasCode()){$('topCodeCard').classList.add('hidden');}
+function bindNets(){document.querySelectorAll('.net').forEach(b=>b.addEventListener('click',()=>{$('ssid').value=b.dataset.ssid;$('pass').focus();}));}
+bindNets();
+$('pwToggle').addEventListener('click',()=>{
+  const showPw=$('pass').type==='password';
+  $('pass').type=showPw?'text':'password';
+  $('pwToggle').textContent=showPw?'Ocultar':'Mostrar';
+});
+$('scanBtn').addEventListener('click',async()=>{
+  $('scanBtn').textContent='Buscando...';
+  try{
+    const r=await fetch('/api/setup/scan',{cache:'no-store'});
+    if(r.ok){$('netList').innerHTML=await r.text();bindNets();}
+  }catch{}
+  $('scanBtn').textContent='Atualizar redes';
+});
 async function copyText(val,btn){
   const label=btn.textContent;
   try{await navigator.clipboard.writeText(val.trim());btn.textContent='Copiado!';}
@@ -269,7 +357,6 @@ async function copyText(val,btn){
 }
 $('copyTopBtn').addEventListener('click',()=>copyText($('initialCode').textContent,$('copyTopBtn')));
 $('copyBtn').addEventListener('click',()=>copyText($('pairCode').textContent,$('copyBtn')));
-document.querySelectorAll('.net').forEach(b=>b.addEventListener('click',()=>{$('ssid').value=b.dataset.ssid;$('pass').focus();}));
 $('retryBtn').addEventListener('click',async()=>{
   await fetch('/api/setup/reset',{method:'POST'}).catch(()=>{});
   show('stepWifi');
@@ -299,7 +386,7 @@ async function poll(){
     if(d.state==='idle'){show('stepWifi');}
     else if(d.state==='connecting_wifi'){show('stepCode');$('liveStatus').textContent=d.message||'Conectando ao Wi-Fi da loja...';}
     else if(d.state==='pairing_init'){show('stepCode');$('liveStatus').textContent='Wi-Fi OK! Registrando código...';}
-    else if(d.state==='waiting_pairing'){show('stepCode');$('liveStatus').textContent='Wi-Fi OK! Aguardando aprovação no Alô Printer...';}
+    else if(d.state==='waiting_pairing'){show('stepCode');$('liveStatus').textContent='Wi-Fi OK! Aguardando aprovação no Alô Chefia...';}
     else if(d.state==='done'){show('stepDone');$('doneLabel').textContent=d.stationLabel?('Estação: '+d.stationLabel):'Impressora vinculada com sucesso.';clearInterval(timer);}
     else if(d.state==='error'){show('stepErr');$('errText').textContent=d.message||'Erro na configuração.';}
   }catch{/* transient Wi-Fi channel switch — keep showing the pairing code safely */}
@@ -309,6 +396,14 @@ timer=setInterval(poll,1500);
 </script></body></html>)HTML";
 
   webServer.send(200, "text/html; charset=utf-8", html);
+}
+
+static void handleScan() {
+  if (portalState == PortalState::IDLE) {
+    scanNetworksCache();
+  }
+  webServer.sendHeader("Cache-Control", "no-store");
+  webServer.send(200, "text/html; charset=utf-8", cachedNetworksHtml);
 }
 
 static void handleConnect() {
@@ -351,7 +446,7 @@ static void handleConnect() {
 
   portalState = PortalState::CONNECTING_WIFI;
   portalMessage = "Conectando em " + activeCfg->wifiSsid + "...";
-  portalUserCode = activeCfg->setupCode;
+  portalUserCode = getFactoryClaimCode();
 
   JsonDocument resp;
   resp["ok"] = true;
@@ -385,7 +480,7 @@ static void handleReset() {
   connectScheduledAtMs = 0;
   portalState = PortalState::IDLE;
   portalMessage = "";
-  portalUserCode = activeCfg ? activeCfg->setupCode : "";
+  portalUserCode = getFactoryClaimCode();
   portalDeviceCode = "";
   syncUiFromPortal();
   webServer.send(200, "application/json", "{\"ok\":true}");
@@ -397,14 +492,13 @@ void wifiPortalBegin(AgentConfig& cfg, UiState& ui, bool autoConnectSavedWifi) {
   portalActive = true;
   portalState = PortalState::IDLE;
   portalMessage = "";
-  portalUserCode = cfg.setupCode;
+  portalUserCode = getFactoryClaimCode();
   portalDeviceCode = "";
   portalWifiIp = "";
   portalStationLabel = "";
   connectScheduledAtMs = 0;
 
   WiFi.mode(WIFI_AP_STA);
-  // Pre-scan nearby networks once before SoftAP starts so the phone UI loads instantly
   scanNetworksCache();
 
   WiFi.softAP(ALO_SETUP_AP_SSID);
@@ -414,6 +508,7 @@ void wifiPortalBegin(AgentConfig& cfg, UiState& ui, bool autoConnectSavedWifi) {
   dnsServer.start(53, "*", apIp);
 
   webServer.on("/", HTTP_GET, handleRoot);
+  webServer.on("/api/setup/scan", HTTP_GET, handleScan);
   webServer.on("/api/setup/connect", HTTP_POST, handleConnect);
   webServer.on("/api/setup/status", HTTP_GET, handleStatus);
   webServer.on("/api/setup/reset", HTTP_POST, handleReset);
@@ -476,8 +571,8 @@ void wifiPortalLoop() {
         String errMsg;
         if (brokerInitPairingRequest(*activeCfg, portalDeviceCode, portalUserCode, errMsg)) {
           portalState = PortalState::WAITING_PAIRING;
-          portalMessage = "Wi-Fi OK! Aguardando aprovação no Alô Printer...";
-          lastPollMs = 0; // Poll immediately in case the code was already pre-approved!
+          portalMessage = "Wi-Fi OK! Aguardando aprovação no Alô Chefia...";
+          lastPollMs = 0;
           syncUiFromPortal();
         } else {
           portalMessage = errMsg;

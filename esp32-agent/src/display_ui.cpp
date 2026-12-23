@@ -8,19 +8,17 @@ static TFT_eSPI tft = TFT_eSPI();
 static UiState lastState;
 static bool hasRendered = false;
 
-// Theme palette (RGB565 dark SaaS console aesthetic)
-static constexpr uint16_t COL_BG      = 0x0861; // Deep slate #0a0f1c
-static constexpr uint16_t COL_HEADER  = 0x10C4; // Slate bar
-static constexpr uint16_t COL_CARD    = 0x10E5; // Card surface
-static constexpr uint16_t COL_BORDER  = 0x29A9; // Subtle border
-static constexpr uint16_t COL_TEXT    = 0xFFFF; // White
-static constexpr uint16_t COL_MUTED   = 0x9CD3; // Muted gray-blue
-static constexpr uint16_t COL_GREEN   = 0x2629; // Online green
-static constexpr uint16_t COL_GREEN_BG= 0x09E3; // Dark green pill
-static constexpr uint16_t COL_AMBER   = 0xFD20; // Amber warning
-static constexpr uint16_t COL_AMBER_BG= 0x3180; // Dark amber pill
-static constexpr uint16_t COL_BLUE    = 0x3DDF; // Accent cyan-blue
-static constexpr uint16_t COL_RED     = 0xF9A6; // Error coral-red
+// Official Alô Chefia Brand Kit palette (RGB565 converted from studio-video-alochefia/src/theme.ts)
+static constexpr uint16_t COL_BG          = 0xFFBA; // creamHero    #fff7d7
+static constexpr uint16_t COL_HEADER      = 0xFF51; // yellowHeader #ffe88e
+static constexpr uint16_t COL_CARD        = 0xFFFF; // white card
+static constexpr uint16_t COL_INK         = 0x0841; // ink          #0a0a0a
+static constexpr uint16_t COL_MUTED       = 0x528A; // inkMuted     #525252
+static constexpr uint16_t COL_GREEN_CTA   = 0x7687; // greenCta     #71d03e
+static constexpr uint16_t COL_ESTOQUE_BG  = 0xDFFA; // estoqueBg    #d9fdd3
+static constexpr uint16_t COL_ESTOQUE_INK = 0x0222; // estoqueInk   #004517
+static constexpr uint16_t COL_AMBER       = 0xFDC3; // resultsBg    #ffb81f
+static constexpr uint16_t COL_RED         = 0xD9A6; // dangerRed    #d93636
 
 static bool sameState(const UiState& a, const UiState& b) {
   return a.view == b.view &&
@@ -38,44 +36,58 @@ static bool sameState(const UiState& a, const UiState& b) {
          a.printedCount == b.printedCount;
 }
 
+static void drawBrutalCard(int x, int y, int w, int h, uint16_t bg, uint16_t border = COL_INK) {
+  tft.fillRoundRect(x + 3, y + 3, w, h, 8, COL_INK);
+  tft.fillRoundRect(x, y, w, h, 8, bg);
+  tft.drawRoundRect(x, y, w, h, 8, border);
+  tft.drawRoundRect(x + 1, y + 1, w - 2, h - 2, 7, border);
+}
+
 static void drawPill(int x, int y, int w, int h, uint16_t bg, uint16_t fg, const String& text) {
-  tft.fillRoundRect(x, y, w, h, 4, bg);
+  tft.fillRoundRect(x, y, w, h, 5, bg);
+  tft.drawRoundRect(x, y, w, h, 5, COL_INK);
   tft.setTextColor(fg, bg);
   tft.setTextDatum(MC_DATUM);
   tft.drawString(text, x + w / 2, y + h / 2, 1);
 }
 
 static void drawHeader(const UiState& s) {
-  tft.fillRect(0, 0, 320, 26, COL_HEADER);
-  tft.drawFastHLine(0, 26, 320, COL_BORDER);
+  tft.fillRect(0, 0, 320, 28, COL_HEADER);
+  tft.fillRect(0, 26, 320, 2, COL_INK);
 
-  tft.setTextColor(COL_TEXT, COL_HEADER);
+  tft.setTextColor(COL_INK, COL_HEADER);
   tft.setTextDatum(ML_DATUM);
-  tft.drawString("ALO PRINTER", 10, 13, 2);
+  tft.drawString("Alo Chefia", 10, 13, 2);
+
+  // Small dark tag badge next to wordmark
+  tft.fillRoundRect(94, 6, 48, 15, 4, COL_INK);
+  tft.setTextColor(COL_HEADER, COL_INK);
+  tft.setTextDatum(MC_DATUM);
+  tft.drawString("PRINTER", 118, 13, 1);
 
   // Wi-Fi badge
   if (s.wifiConnected) {
-    drawPill(182, 5, 58, 16, COL_GREEN_BG, COL_GREEN, "WIFI OK");
+    drawPill(182, 5, 58, 17, COL_GREEN_CTA, COL_INK, "WIFI OK");
   } else {
-    drawPill(182, 5, 58, 16, COL_AMBER_BG, COL_AMBER, "NO WIFI");
+    drawPill(182, 5, 58, 17, COL_AMBER, COL_INK, "NO WIFI");
   }
 
   // USB badge
   if (s.usbConnected) {
-    drawPill(246, 5, 64, 16, COL_GREEN_BG, COL_GREEN, "USB OK");
+    drawPill(246, 5, 64, 17, COL_GREEN_CTA, COL_INK, "USB OK");
   } else {
-    drawPill(246, 5, 64, 16, COL_AMBER_BG, COL_AMBER, "SEM USB");
+    drawPill(246, 5, 64, 17, COL_AMBER, COL_INK, "SEM USB");
   }
 }
 
 static void drawFooter(const String& leftHint, const String& rightHint) {
   tft.fillRect(0, 148, 320, 22, COL_HEADER);
-  tft.drawFastHLine(0, 148, 320, COL_BORDER);
-  tft.setTextColor(COL_MUTED, COL_HEADER);
+  tft.fillRect(0, 148, 320, 2, COL_INK);
+  tft.setTextColor(COL_INK, COL_HEADER);
   tft.setTextDatum(ML_DATUM);
-  tft.drawString(leftHint, 10, 159, 1);
+  tft.drawString(leftHint, 10, 160, 1);
   tft.setTextDatum(MR_DATUM);
-  tft.drawString(rightHint, 310, 159, 1);
+  tft.drawString(rightHint, 310, 160, 1);
 }
 
 static String truncate(const String& s, size_t maxLen) {
@@ -108,54 +120,53 @@ void displayUiUpdate(const UiState& state, bool force) {
 
   switch (state.view) {
     case UiView::BOOT: {
+      drawBrutalCard(24, 42, 268, 86, COL_CARD);
       tft.setTextDatum(MC_DATUM);
-      tft.setTextColor(COL_TEXT, COL_BG);
-      tft.drawString("Iniciando Alo Printer...", 160, 82, 4);
-      tft.setTextColor(COL_MUTED, COL_BG);
-      tft.drawString(ALO_FW_VERSION, 160, 114, 2);
+      tft.setTextColor(COL_INK, COL_CARD);
+      tft.drawString("Alo Printer", 158, 76, 4);
+      tft.setTextColor(COL_MUTED, COL_CARD);
+      tft.drawString(ALO_FW_VERSION, 158, 106, 2);
       drawFooter("ESP32-S3 USB Host", "Iniciando...");
       break;
     }
 
     case UiView::SETUP_PORTAL: {
-      tft.fillRoundRect(14, 38, 292, 98, 8, COL_CARD);
-      tft.drawRoundRect(14, 38, 292, 98, 8, COL_BLUE);
+      drawBrutalCard(14, 36, 288, 102, COL_ESTOQUE_BG);
 
       tft.setTextDatum(TC_DATUM);
-      tft.setTextColor(COL_BLUE, COL_CARD);
-      tft.drawString("CONFIGURAR WI-FI", 160, 46, 2);
+      tft.setTextColor(COL_ESTOQUE_INK, COL_ESTOQUE_BG);
+      tft.drawString("CONFIGURAR WI-FI", 158, 46, 2);
 
-      tft.setTextColor(COL_MUTED, COL_CARD);
-      tft.drawString("Wi-Fi: " ALO_SETUP_AP_SSID "  |  192.168.4.1", 160, 68, 1);
+      tft.setTextColor(COL_INK, COL_ESTOQUE_BG);
+      tft.drawString(ALO_SETUP_AP_SSID "  |  192.168.4.1", 158, 68, 1);
 
       if (state.pairingCode.length() > 0) {
-        tft.setTextColor(COL_MUTED, COL_CARD);
-        tft.drawString("CODIGO:", 160, 86, 1);
-        tft.setTextColor(COL_GREEN, COL_CARD);
-        tft.drawString(state.pairingCode, 160, 98, 4);
+        tft.setTextColor(COL_MUTED, COL_ESTOQUE_BG);
+        tft.drawString("CODIGO FIXO:", 158, 86, 1);
+        tft.setTextColor(COL_ESTOQUE_INK, COL_ESTOQUE_BG);
+        tft.drawString(state.pairingCode, 158, 100, 4);
       } else {
-        tft.setTextColor(COL_GREEN, COL_CARD);
-        tft.drawString("http://192.168.4.1", 160, 102, 2);
+        tft.setTextColor(COL_ESTOQUE_INK, COL_ESTOQUE_BG);
+        tft.drawString("http://192.168.4.1", 158, 104, 2);
       }
 
-      drawFooter("Sem senha", "[B1] Teste USB");
+      drawFooter("Wi-Fi sem senha", "[B1] Teste USB");
       break;
     }
 
     case UiView::CONNECTING: {
-      tft.fillRoundRect(18, 44, 284, 86, 8, COL_CARD);
-      tft.drawRoundRect(18, 44, 284, 86, 8, COL_BORDER);
+      drawBrutalCard(18, 42, 280, 90, COL_CARD);
 
       tft.setTextDatum(MC_DATUM);
-      tft.setTextColor(COL_BLUE, COL_CARD);
-      tft.drawString("CONECTANDO", 160, 68, 2);
+      tft.setTextColor(COL_ESTOQUE_INK, COL_CARD);
+      tft.drawString("CONECTANDO", 158, 66, 2);
 
-      tft.setTextColor(COL_TEXT, COL_CARD);
-      tft.drawString(truncate(state.statusLine, 34), 160, 96, 2);
+      tft.setTextColor(COL_INK, COL_CARD);
+      tft.drawString(truncate(state.statusLine, 32), 158, 94, 2);
 
       if (state.wifiIp.length() > 0) {
         tft.setTextColor(COL_MUTED, COL_CARD);
-        tft.drawString("IP: " + state.wifiIp, 160, 118, 1);
+        tft.drawString("IP: " + state.wifiIp, 158, 116, 1);
       }
 
       drawFooter("[B1] Teste USB", "Segure [B2] Config");
@@ -163,44 +174,42 @@ void displayUiUpdate(const UiState& state, bool force) {
     }
 
     case UiView::PAIRING: {
-      tft.fillRoundRect(18, 36, 284, 102, 8, COL_CARD);
-      tft.drawRoundRect(18, 36, 284, 102, 8, COL_BLUE);
+      drawBrutalCard(18, 36, 280, 102, COL_ESTOQUE_BG);
 
       tft.setTextDatum(TC_DATUM);
-      tft.setTextColor(COL_MUTED, COL_CARD);
-      tft.drawString("DIGITE NO PAINEL ALO PRINTER", 160, 46, 1);
+      tft.setTextColor(COL_ESTOQUE_INK, COL_ESTOQUE_BG);
+      tft.drawString("DIGITE NO ALO CHEFIA", 158, 46, 1);
 
       tft.setTextDatum(MC_DATUM);
-      tft.setTextColor(COL_GREEN, COL_CARD);
+      tft.setTextColor(COL_ESTOQUE_INK, COL_ESTOQUE_BG);
       String code = state.pairingCode.length() > 0 ? state.pairingCode : "---";
-      tft.drawString(code, 160, 84, 4);
+      tft.drawString(code, 158, 84, 4);
 
       tft.setTextDatum(BC_DATUM);
-      tft.setTextColor(COL_TEXT, COL_CARD);
-      tft.drawString(truncate(state.statusLine, 38), 160, 128, 1);
+      tft.setTextColor(COL_INK, COL_ESTOQUE_BG);
+      tft.drawString(truncate(state.statusLine, 36), 158, 128, 1);
 
       drawFooter("[B1] Teste USB", "Segure [B2] Wi-Fi");
       break;
     }
 
     case UiView::ONLINE: {
-      drawPill(14, 36, 108, 22, COL_GREEN_BG, COL_GREEN, "CONECTADO");
+      drawPill(14, 36, 108, 22, COL_GREEN_CTA, COL_INK, "CONECTADO");
 
       tft.setTextDatum(MR_DATUM);
-      tft.setTextColor(COL_MUTED, COL_BG);
-      tft.drawString("Modo: " + state.formatLabel, 306, 47, 2);
+      tft.setTextColor(COL_INK, COL_BG);
+      tft.drawString("Modo: " + state.formatLabel, 304, 47, 2);
 
-      tft.fillRoundRect(14, 66, 292, 72, 8, COL_CARD);
-      tft.drawRoundRect(14, 66, 292, 72, 8, COL_BORDER);
+      drawBrutalCard(14, 65, 288, 72, COL_CARD);
 
       tft.setTextDatum(ML_DATUM);
-      tft.setTextColor(COL_TEXT, COL_CARD);
+      tft.setTextColor(COL_INK, COL_CARD);
       String label = state.stationLabel.length() > 0 ? state.stationLabel : "ESP32-S3";
-      tft.drawString(truncate(label, 24), 26, 84, 2);
+      tft.drawString(truncate(label, 22), 26, 84, 2);
 
-      tft.setTextColor(state.usbConnected ? COL_GREEN : COL_AMBER, COL_CARD);
+      tft.setTextColor(state.usbConnected ? COL_ESTOQUE_INK : COL_RED, COL_CARD);
       String printerText = state.usbConnected ? state.usbPrinterName : "Plugue a impressora USB";
-      tft.drawString(truncate(printerText, 36), 26, 106, 1);
+      tft.drawString(truncate(printerText, 34), 26, 106, 1);
 
       tft.setTextColor(COL_MUTED, COL_CARD);
       String ipInfo = state.wifiIp.length() > 0 ? ("IP " + state.wifiIp) : "Sem IP";
@@ -208,49 +217,47 @@ void displayUiUpdate(const UiState& state, bool force) {
 
       // Counter badge on right side of card
       tft.setTextDatum(MR_DATUM);
-      tft.setTextColor(COL_BLUE, COL_CARD);
-      tft.drawString(String(state.printedCount), 292, 92, 4);
+      tft.setTextColor(COL_ESTOQUE_INK, COL_CARD);
+      tft.drawString(String(state.printedCount), 290, 92, 4);
       tft.setTextColor(COL_MUTED, COL_CARD);
-      tft.drawString("etiquetas", 292, 120, 1);
+      tft.drawString("etiquetas", 290, 120, 1);
 
       drawFooter("[B1] Teste USB", "Segure [B2] Wi-Fi");
       break;
     }
 
     case UiView::PRINTING: {
-      tft.fillRoundRect(14, 38, 292, 98, 8, COL_GREEN_BG);
-      tft.drawRoundRect(14, 38, 292, 98, 8, COL_GREEN);
+      drawBrutalCard(14, 38, 288, 98, COL_GREEN_CTA);
 
       tft.setTextDatum(MC_DATUM);
-      tft.setTextColor(COL_GREEN, COL_GREEN_BG);
-      tft.drawString("IMPRIMINDO...", 160, 68, 4);
+      tft.setTextColor(COL_INK, COL_GREEN_CTA);
+      tft.drawString("IMPRIMINDO...", 158, 68, 4);
 
-      tft.setTextColor(COL_TEXT, COL_GREEN_BG);
+      tft.setTextColor(COL_ESTOQUE_INK, COL_GREEN_CTA);
       String detail = "Job #" + state.activeJobShort;
       if (state.activeJobBytes > 0) {
         detail += "  (" + String(state.activeJobBytes) + " B)";
       }
-      tft.drawString(detail, 160, 104, 2);
+      tft.drawString(detail, 158, 104, 2);
 
       drawFooter("Aguarde finalizar...", "SHA-256 OK");
       break;
     }
 
     case UiView::ERROR: {
-      tft.fillRoundRect(14, 38, 292, 98, 8, COL_CARD);
-      tft.drawRoundRect(14, 38, 292, 98, 8, COL_RED);
+      drawBrutalCard(14, 38, 288, 98, COL_CARD, COL_RED);
 
       tft.setTextDatum(TC_DATUM);
       tft.setTextColor(COL_RED, COL_CARD);
-      tft.drawString("ATENCAO", 160, 50, 2);
+      tft.drawString("ATENCAO", 158, 50, 2);
 
       tft.setTextDatum(MC_DATUM);
-      tft.setTextColor(COL_TEXT, COL_CARD);
-      tft.drawString(truncate(state.errorText, 38), 160, 88, 2);
+      tft.setTextColor(COL_INK, COL_CARD);
+      tft.drawString(truncate(state.errorText, 36), 158, 86, 2);
 
       tft.setTextDatum(BC_DATUM);
       tft.setTextColor(COL_MUTED, COL_CARD);
-      tft.drawString(truncate(state.statusLine, 42), 160, 126, 1);
+      tft.drawString(truncate(state.statusLine, 40), 158, 124, 1);
 
       drawFooter("[B1] Teste USB", "Segure [B2] Wi-Fi");
       break;
