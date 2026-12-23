@@ -27,6 +27,7 @@ export interface PairingSession {
   hostname: string;
   platform: string;
   version: string;
+  hardwareId?: string;
   createdAt: number;
   expiresAt: number;
   status: "pending" | "approved" | "consumed";
@@ -52,6 +53,8 @@ export interface AgentRecord {
   hostname: string;
   platform: string;
   version: string;
+  hardwareId?: string;
+  claimCode?: string;
   printers: PrinterInfo[];
   defaultLabelPrinter?: string | null;
   supportedFormats?: PrintFormat[];
@@ -120,6 +123,8 @@ export class BrokerStore {
   private readonly pairingByDeviceCode = new Map<string, PairingSession>();
   private readonly pairingByUserCode = new Map<string, PairingSession>();
   private readonly preApprovedByUserCode = new Map<string, PreApprovedPairing>();
+  private readonly claimedByCode = new Map<string, string>();
+  private readonly claimedByHardwareId = new Map<string, string>();
   private readonly agents = new Map<string, AgentRecord>();
   private readonly agentIdByRefreshHash = new Map<string, string>();
   private readonly jobs = new Map<string, PrintJobRecord>();
@@ -186,11 +191,25 @@ export class BrokerStore {
       .slice(0, limit);
   }
 
+  isHardwareOrCodeClaimed(preferredUserCode?: string, hardwareId?: string): boolean {
+    if (hardwareId && this.claimedByHardwareId.has(hardwareId)) {
+      return true;
+    }
+    if (preferredUserCode) {
+      const normalized = normalizeUserCode(preferredUserCode);
+      if (this.claimedByCode.has(normalized)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   createPairingSession(input: {
     hostname: string;
     platform: string;
     version: string;
     preferredUserCode?: string;
+    hardwareId?: string;
   }): PairingSession {
     this.sweepExpiredPairings();
 
@@ -208,7 +227,7 @@ export class BrokerStore {
 
     if (!userCode) {
       userCode = generateUserCode();
-      while (this.pairingByUserCode.has(userCode)) {
+      while (this.pairingByUserCode.has(userCode) || this.claimedByCode.has(userCode)) {
         userCode = generateUserCode();
       }
     }
@@ -219,6 +238,7 @@ export class BrokerStore {
       hostname: input.hostname,
       platform: input.platform,
       version: input.version,
+      hardwareId: input.hardwareId,
       createdAt: Date.now(),
       expiresAt: Date.now() + this.pairCodeTtlMs,
       status: "pending",
@@ -258,9 +278,21 @@ export class BrokerStore {
   }):
     | { ok: true; preApproved: false; session: PairingSession }
     | { ok: true; preApproved: true; userCode: string; label: string }
-    | { ok: false; reason: "not_found" | "expired" | "already_used" } {
+    | { ok: false; reason: "not_found" | "expired" | "already_used" | "already_claimed" } {
     this.sweepExpiredPairings();
     const normalized = normalizeUserCode(input.userCode);
+
+    // Claim Once protection: reject claiming a hardware code already owned by an active agent
+    if (this.claimedByCode.has(normalized)) {
+      this.audit({
+        tenantId: input.tenantId,
+        actor: input.actor,
+        action: "SECURITY_CLAIM_ALREADY_OWNED",
+        meta: { userCode: normalized },
+      });
+      return { ok: false, reason: "already_claimed" };
+    }
+
     const session = this.pairingByUserCode.get(normalized);
     if (!session) {
       // Allow 10-minute pre-approval when a device displays its pairing code
@@ -341,6 +373,14 @@ export class BrokerStore {
     session.status = "consumed";
     this.deletePairing(session);
 
+    // Defensive Claim Once check at issuance time
+    if (
+      this.claimedByCode.has(session.userCode) ||
+      (session.hardwareId && this.claimedByHardwareId.has(session.hardwareId))
+    ) {
+      return { status: "expired" };
+    }
+
     const agentId = crypto.randomUUID();
     const refreshToken = generateOpaqueToken(32);
     const refreshHash = sha256Hex(refreshToken);
@@ -352,6 +392,8 @@ export class BrokerStore {
       hostname: session.hostname,
       platform: session.platform,
       version: session.version,
+      hardwareId: session.hardwareId,
+      claimCode: session.userCode,
       printers: [],
       online: false,
       createdAt: Date.now(),
@@ -362,6 +404,10 @@ export class BrokerStore {
 
     this.agents.set(agentId, agent);
     this.agentIdByRefreshHash.set(refreshHash, agentId);
+    this.claimedByCode.set(session.userCode, agentId);
+    if (session.hardwareId) {
+      this.claimedByHardwareId.set(session.hardwareId, agentId);
+    }
 
     const { token: accessToken, expiresAtMs } = signJwt(
       { sub: agentId, tid: agent.tenantId, typ: "agent_access" },
@@ -566,12 +612,19 @@ export class BrokerStore {
       agent.revokedAt = Date.now();
       agent.revokeReason = reason;
       agent.online = false;
+      // Release Claim Once locks so the device can be legitimately moved/re-claimed in another store
+      if (agent.claimCode && this.claimedByCode.get(agent.claimCode) === agent.agentId) {
+        this.claimedByCode.delete(agent.claimCode);
+      }
+      if (agent.hardwareId && this.claimedByHardwareId.get(agent.hardwareId) === agent.agentId) {
+        this.claimedByHardwareId.delete(agent.hardwareId);
+      }
       this.audit({
         tenantId,
         actor,
         action: "AGENT_REVOKED",
         agentId,
-        meta: { reason },
+        meta: { reason, claimCode: agent.claimCode },
       });
     }
     return agent;

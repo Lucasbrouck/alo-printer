@@ -69,8 +69,7 @@ static const char* portalStateName() {
 
 static String activeDisplayCode() {
   if (portalUserCode.length() > 0) return portalUserCode;
-  if (activeCfg && activeCfg->setupCode.length() > 0) return activeCfg->setupCode;
-  return "";
+  return getFactoryClaimCode();
 }
 
 static void syncUiFromPortal() {
@@ -198,7 +197,7 @@ summary{color:#94a3b8;font-size:.82rem;cursor:pointer}
 
 <div id="stepWifi">
   <div class="code-card" id="topCodeCard">
-    <p class="code-label">Código desta impressora</p>
+    <p class="code-label">Código fixo desta impressora</p>
     <div class="code-val" id="initialCode">)HTML" + (setupCode.length() ? setupCode : "---") + R"HTML(</div>
     <button type="button" class="copy-mini" id="copyTopBtn">Copiar código</button>
   </div>
@@ -481,8 +480,12 @@ void wifiPortalLoop() {
           lastPollMs = 0; // Poll immediately in case the code was already pre-approved!
           syncUiFromPortal();
         } else {
-          portalMessage = "Erro ao registrar código: " + errMsg;
+          portalMessage = errMsg;
           Serial.printf("[PORTAL] %s\n", portalMessage.c_str());
+          if (errMsg.indexOf("ja vinculado") >= 0) {
+            portalState = PortalState::ERROR;
+            syncUiFromPortal();
+          }
         }
       }
       break;

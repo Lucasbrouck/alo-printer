@@ -225,6 +225,15 @@ export function createBrokerServer(
       return;
     }
 
+    if (store.isHardwareOrCodeClaimed(parsed.data.preferredUserCode, parsed.data.hardwareId)) {
+      res.status(409).json({
+        error:
+          "Aparelho já está vinculado a outra conta. Desvincule na conta anterior antes de vincular novamente.",
+        code: "ALREADY_CLAIMED",
+      });
+      return;
+    }
+
     const session = store.createPairingSession(parsed.data);
     res.status(201).json({
       deviceCode: session.deviceCode,
@@ -301,6 +310,14 @@ export function createBrokerServer(
     });
 
     if (!result.ok) {
+      if (result.reason === "already_claimed") {
+        res.status(409).json({
+          error:
+            "Este código já está vinculado a outra conta. Desvincule na conta antiga antes de vincular novamente.",
+          code: "ALREADY_CLAIMED",
+        });
+        return;
+      }
       const status = result.reason === "not_found" ? 404 : 409;
       res.status(status).json({ error: `Pairing code ${result.reason}` });
       return;

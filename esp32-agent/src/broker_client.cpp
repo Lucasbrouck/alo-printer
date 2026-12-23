@@ -304,9 +304,8 @@ bool brokerInitPairingRequest(
   reqDoc["hostname"] = getHostname();
   reqDoc["platform"] = ALO_PLATFORM_NAME;
   reqDoc["version"] = ALO_FW_VERSION;
-  if (cfg.setupCode.length() > 0) {
-    reqDoc["preferredUserCode"] = cfg.setupCode;
-  }
+  reqDoc["hardwareId"] = getFactoryHardwareId();
+  reqDoc["preferredUserCode"] = getFactoryClaimCode();
   String reqBody;
   serializeJson(reqDoc, reqBody);
 
@@ -316,6 +315,11 @@ bool brokerInitPairingRequest(
   if (!httpPostJson(url, reqBody, status, resp)) {
     outError = "Sem resposta do servidor";
     Serial.printf("[PAIR] Falha init (rede): %s\n", url.c_str());
+    return false;
+  }
+  if (status == 409) {
+    outError = "Aparelho ja vinculado em outra conta. Desvincule primeiro.";
+    Serial.printf("[PAIR] Claim Once bloqueado (HTTP 409): %s\n", resp.c_str());
     return false;
   }
   if (status != 201) {
@@ -390,7 +394,7 @@ bool brokerPollPairingRequest(
   cfg.accessToken = String(resDoc["accessToken"] | "");
   cfg.refreshToken = String(resDoc["refreshToken"] | "");
   cfg.accessTokenExpiresAt = resDoc["accessTokenExpiresAt"] | 0LL;
-  cfg.setupCode = "";
+  cfg.setupCode = getFactoryClaimCode();
   storageSaveCredentials(cfg);
 
   outStatus = "approved";

@@ -298,7 +298,7 @@ function renderAgents(agents) {
             <span class="badge ${badgeClass}">${badgeText}</span>
           </div>
           <div class="muted" style="margin:0;font-size:0.76rem">
-            ${escapeHtml(a.hostname)} · ${escapeHtml(a.platform)} · v${escapeHtml(a.version)}${a.supportedFormats ? ` · ${escapeHtml(a.supportedFormats.join("/").toUpperCase())}` : ""}
+            ${escapeHtml(a.hostname)} · ${escapeHtml(a.platform)} · v${escapeHtml(a.version)}${a.supportedFormats ? ` · ${escapeHtml(a.supportedFormats.join("/").toUpperCase())}` : ""}${a.claimCode ? ` · Código: <code>${escapeHtml(a.claimCode)}</code>` : ""}
           </div>
           <div>${renderUpdateBadge(a.updateStatus)}</div>
           <div class="printer-tags">${printers || `<span class="empty">Aguardando lista...</span>`}</div>
@@ -308,7 +308,7 @@ function renderAgents(agents) {
               : `<div class="agent-actions">
                   <button class="btn ghost mini" data-check-update-id="${escapeHtml(a.agentId)}">Checar Atualização</button>
                   <button class="btn ghost mini" data-restart-id="${escapeHtml(a.agentId)}">Reiniciar Agente</button>
-                  <button class="btn danger" data-revoke-id="${escapeHtml(a.agentId)}">Revogar (Kill-Switch)</button>
+                  <button class="btn danger" data-revoke-id="${escapeHtml(a.agentId)}">Desvincular (Liberar)</button>
                 </div>`
           }
         </div>

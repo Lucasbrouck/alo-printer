@@ -29,3 +29,8 @@ void storageSaveWifi(const AgentConfig& cfg);
 void storageSaveCredentials(const AgentConfig& cfg);
 void storageClearPairing(AgentConfig& cfg);
 void storageFactoryReset(AgentConfig& cfg);
+
+// Deterministic factory-unique identity derived from the ESP32-S3 eFuse MAC
+// (survives full flash erase / NVS wipe).
+String getFactoryHardwareId();
+String getFactoryClaimCode();

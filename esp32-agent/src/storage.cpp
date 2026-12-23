@@ -1,24 +1,51 @@
 #include "storage.h"
 #include "config.h"
 #include <Preferences.h>
-#include <esp_system.h>
+#include <mbedtls/sha256.h>
+#include <mbedtls/version.h>
+#include <cstdio>
+#include <cstring>
 
 static const char* NVS_NAMESPACE = "aloprinter";
 static const char SETUP_CODE_ALPHABET[] = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 
-static String generateSetupCode() {
-  char raw[8];
-  for (int i = 0; i < 6; i++) {
-    raw[i] = SETUP_CODE_ALPHABET[esp_random() % 32];
-  }
+static String getFactoryMacHex() {
+  uint64_t mac = ESP.getEfuseMac();
+  char buf[13];
+  snprintf(buf, sizeof(buf), "%012llx",
+           static_cast<unsigned long long>(mac & 0xFFFFFFFFFFFFULL));
+  return String(buf);
+}
+
+String getFactoryHardwareId() {
+  return "esp32s3-" + getFactoryMacHex();
+}
+
+String getFactoryClaimCode() {
+  String input = "ALO-PRINTER-HW-V1:" + getFactoryMacHex();
+  uint8_t digest[32];
+
+  mbedtls_sha256_context ctx;
+  mbedtls_sha256_init(&ctx);
+#if defined(MBEDTLS_VERSION_NUMBER) && MBEDTLS_VERSION_NUMBER >= 0x03000000
+  mbedtls_sha256_starts(&ctx, 0);
+  mbedtls_sha256_update(&ctx, reinterpret_cast<const unsigned char*>(input.c_str()), input.length());
+  mbedtls_sha256_finish(&ctx, digest);
+#else
+  mbedtls_sha256_starts_ret(&ctx, 0);
+  mbedtls_sha256_update_ret(&ctx, reinterpret_cast<const unsigned char*>(input.c_str()), input.length());
+  mbedtls_sha256_finish_ret(&ctx, digest);
+#endif
+  mbedtls_sha256_free(&ctx);
+
   char out[8];
-  out[0] = raw[0];
-  out[1] = raw[1];
-  out[2] = raw[2];
+  out[0] = SETUP_CODE_ALPHABET[digest[0] % 32];
+  out[1] = SETUP_CODE_ALPHABET[digest[1] % 32];
+  out[2] = SETUP_CODE_ALPHABET[digest[2] % 32];
   out[3] = '-';
-  out[4] = raw[3];
-  out[5] = raw[4];
-  out[6] = raw[5];
+  out[4] = SETUP_CODE_ALPHABET[digest[3] % 32];
+  out[5] = SETUP_CODE_ALPHABET[digest[4] % 32];
+  out[6] = SETUP_CODE_ALPHABET[digest[5] % 32];
   out[7] = '\0';
   return String(out);
 }
@@ -33,7 +60,6 @@ void storageLoad(AgentConfig& cfg) {
   cfg.preferredFormat = prefs.getString("fmt", ALO_DEFAULT_FORMAT);
   cfg.escposMode = prefs.getString("emode", ALO_DEFAULT_ESCPOS_MODE);
 
-  cfg.setupCode = prefs.getString("setupCd", "");
   cfg.agentId = prefs.getString("agentId", "");
   cfg.tenantId = prefs.getString("tenantId", "");
   cfg.label = prefs.getString("label", "");
@@ -43,14 +69,8 @@ void storageLoad(AgentConfig& cfg) {
 
   prefs.end();
 
-  if (!cfg.isPaired() && cfg.setupCode.length() == 0) {
-    cfg.setupCode = generateSetupCode();
-    Preferences writePrefs;
-    writePrefs.begin(NVS_NAMESPACE, false);
-    writePrefs.putString("setupCd", cfg.setupCode);
-    writePrefs.end();
-    Serial.printf("[NVS] Novo codigo de configuracao gerado: %s\n", cfg.setupCode.c_str());
-  }
+  // Always deterministic from hardware eFuse (never lost on erase/reset)
+  cfg.setupCode = getFactoryClaimCode();
 
   if (cfg.brokerUrl.length() == 0) {
     cfg.brokerUrl = ALO_DEFAULT_BROKER_URL;
@@ -80,7 +100,6 @@ void storageSaveWifi(const AgentConfig& cfg) {
 void storageSaveCredentials(const AgentConfig& cfg) {
   Preferences prefs;
   prefs.begin(NVS_NAMESPACE, false);
-  prefs.remove("setupCd");
   prefs.putString("agentId", cfg.agentId);
   prefs.putString("tenantId", cfg.tenantId);
   prefs.putString("label", cfg.label);
@@ -97,7 +116,7 @@ void storageClearPairing(AgentConfig& cfg) {
   cfg.accessToken = "";
   cfg.refreshToken = "";
   cfg.accessTokenExpiresAt = 0;
-  cfg.setupCode = generateSetupCode();
+  cfg.setupCode = getFactoryClaimCode();
 
   Preferences prefs;
   prefs.begin(NVS_NAMESPACE, false);
@@ -107,7 +126,6 @@ void storageClearPairing(AgentConfig& cfg) {
   prefs.remove("accTok");
   prefs.remove("refTok");
   prefs.remove("accExp");
-  prefs.putString("setupCd", cfg.setupCode);
   prefs.end();
 }
 

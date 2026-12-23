@@ -1028,4 +1028,116 @@ describe("Alô Printer — E2E Functional & Security Suite", () => {
       await broker.close();
     }
   });
+
+  it("18. Claim Once blocks duplicate claims across tenants until original store unlinks", async () => {
+    const broker = createBrokerServer({ port: 0, host: "127.0.0.1" });
+    const { baseUrl } = await broker.listen();
+
+    try {
+      const hardwareId = "esp32s3-30eda0bf6a88";
+      const claimCode = "H4K-9M2";
+
+      // 1. Matriz claims the factory-unique ESP32
+      const init1 = await fetch(`${baseUrl}/api/agents/pair/init`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          hostname: "ESP32-S3-6A88",
+          platform: "esp32-s3",
+          version: "0.7.0-esp32",
+          hardwareId,
+          preferredUserCode: claimCode,
+        }),
+      });
+      assert.equal(init1.status, 201);
+      const { deviceCode: dev1 } = (await init1.json()) as { deviceCode: string };
+
+      const approve1 = await fetch(`${baseUrl}/api/agents/pair/approve`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Demo-Tenant-Token": MATRIZ_TOKEN,
+        },
+        body: JSON.stringify({ userCode: claimCode, label: "Cozinha Matriz" }),
+      });
+      assert.equal(approve1.status, 200);
+
+      const poll1 = await pollPairingOnce(baseUrl, dev1);
+      assert.equal(poll1.status, "approved");
+      assert.equal(poll1.credentials.tenantId, "tenant-matriz");
+
+      // 2. Filial tries to claim the SAME code -> MUST be blocked with 409 ALREADY_CLAIMED
+      const stealRes = await fetch(`${baseUrl}/api/agents/pair/approve`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Demo-Tenant-Token": FILIAL_TOKEN,
+        },
+        body: JSON.stringify({ userCode: claimCode, label: "Tentativa Indevida" }),
+      });
+      assert.equal(stealRes.status, 409);
+      const stealBody = (await stealRes.json()) as { code: string };
+      assert.equal(stealBody.code, "ALREADY_CLAIMED");
+
+      // 3. Re-init with same hardwareId while still owned by Matriz -> MUST return 409
+      const dupInit = await fetch(`${baseUrl}/api/agents/pair/init`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          hostname: "ESP32-S3-6A88",
+          platform: "esp32-s3",
+          version: "0.7.0-esp32",
+          hardwareId,
+          preferredUserCode: claimCode,
+        }),
+      });
+      assert.equal(dupInit.status, 409);
+
+      // 4. Matriz unlinks (releases Claim Once lock)
+      const unlinkRes = await fetch(
+        `${baseUrl}/api/agents/${poll1.credentials.agentId}/revoke`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Demo-Tenant-Token": MATRIZ_TOKEN,
+          },
+          body: JSON.stringify({ reason: "moved_to_filial" }),
+        }
+      );
+      assert.equal(unlinkRes.status, 200);
+
+      // 5. Filial can now legitimately claim the EXACT same factory code!
+      const approve2 = await fetch(`${baseUrl}/api/agents/pair/approve`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Demo-Tenant-Token": FILIAL_TOKEN,
+        },
+        body: JSON.stringify({ userCode: claimCode, label: "Cozinha Filial" }),
+      });
+      assert.equal(approve2.status, 200);
+
+      const init2 = await fetch(`${baseUrl}/api/agents/pair/init`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          hostname: "ESP32-S3-6A88",
+          platform: "esp32-s3",
+          version: "0.7.0-esp32",
+          hardwareId,
+          preferredUserCode: claimCode,
+        }),
+      });
+      assert.equal(init2.status, 201);
+      const { deviceCode: dev2 } = (await init2.json()) as { deviceCode: string };
+
+      const poll2 = await pollPairingOnce(baseUrl, dev2);
+      assert.equal(poll2.status, "approved");
+      assert.equal(poll2.credentials.tenantId, "tenant-filial");
+      assert.equal(poll2.credentials.label, "Cozinha Filial");
+    } finally {
+      await broker.close();
+    }
+  });
 });

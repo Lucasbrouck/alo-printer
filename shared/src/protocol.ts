@@ -200,6 +200,7 @@ export const PairInitRequestSchema = z.object({
   platform: z.string().min(1).max(40),
   version: z.string().min(1).max(40).default("0.1.0"),
   preferredUserCode: z.string().trim().min(6).max(12).optional(),
+  hardwareId: z.string().trim().min(4).max(80).optional(),
 });
 
 export const PairApproveRequestSchema = z.object({
