@@ -7,7 +7,7 @@
 #endif
 
 // Firmware identity reported to the Alô Printer Broker
-#define ALO_FW_VERSION "0.5.0-esp32"
+#define ALO_FW_VERSION "0.6.0-esp32"
 #define ALO_PLATFORM_NAME "esp32-s3"
 
 // Fixed dedicated printer name so the user NEVER needs to pick a printer in the SaaS

@@ -123,17 +123,20 @@ void displayUiUpdate(const UiState& state, bool force) {
 
       tft.setTextDatum(TC_DATUM);
       tft.setTextColor(COL_BLUE, COL_CARD);
-      tft.drawString("CONFIGURAR WI-FI", 160, 48, 2);
+      tft.drawString("CONFIGURAR WI-FI", 160, 46, 2);
 
       tft.setTextColor(COL_MUTED, COL_CARD);
-      tft.drawString("1. Conecte o celular na rede:", 160, 72, 1);
-      tft.setTextColor(COL_TEXT, COL_CARD);
-      tft.drawString(ALO_SETUP_AP_SSID, 160, 86, 2);
+      tft.drawString("Wi-Fi: " ALO_SETUP_AP_SSID "  |  192.168.4.1", 160, 68, 1);
 
-      tft.setTextColor(COL_MUTED, COL_CARD);
-      tft.drawString("2. Abra no navegador:", 160, 108, 1);
-      tft.setTextColor(COL_GREEN, COL_CARD);
-      tft.drawString("http://192.168.4.1", 160, 120, 2);
+      if (state.pairingCode.length() > 0) {
+        tft.setTextColor(COL_MUTED, COL_CARD);
+        tft.drawString("CODIGO:", 160, 86, 1);
+        tft.setTextColor(COL_GREEN, COL_CARD);
+        tft.drawString(state.pairingCode, 160, 98, 4);
+      } else {
+        tft.setTextColor(COL_GREEN, COL_CARD);
+        tft.drawString("http://192.168.4.1", 160, 102, 2);
+      }
 
       drawFooter("Sem senha", "[B1] Teste USB");
       break;

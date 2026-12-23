@@ -9,6 +9,9 @@ struct AgentConfig {
   String preferredFormat; // "escpos" or "tspl"
   String escposMode;      // "gap" or "continuous"
 
+  // Persistent pairing code generated locally before Wi-Fi connects (cleared once paired)
+  String setupCode;
+
   // Pairing & rotating OAuth Device Flow credentials
   String agentId;
   String tenantId;

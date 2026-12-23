@@ -308,10 +308,13 @@ export function createBrokerServer(
 
     res.json({
       ok: true,
-      userCode: result.session.userCode,
-      hostname: result.session.hostname,
-      platform: result.session.platform,
-      label: result.session.approvedLabel,
+      userCode: result.preApproved ? result.userCode : result.session.userCode,
+      hostname: result.preApproved
+        ? "Aguardando aparelho conectar..."
+        : result.session.hostname,
+      platform: result.preApproved ? "esp32-s3" : result.session.platform,
+      label: result.preApproved ? result.label : result.session.approvedLabel,
+      preApproved: result.preApproved,
     });
   });
 

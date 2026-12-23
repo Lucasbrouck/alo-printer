@@ -304,6 +304,9 @@ bool brokerInitPairingRequest(
   reqDoc["hostname"] = getHostname();
   reqDoc["platform"] = ALO_PLATFORM_NAME;
   reqDoc["version"] = ALO_FW_VERSION;
+  if (cfg.setupCode.length() > 0) {
+    reqDoc["preferredUserCode"] = cfg.setupCode;
+  }
   String reqBody;
   serializeJson(reqDoc, reqBody);
 
@@ -387,6 +390,7 @@ bool brokerPollPairingRequest(
   cfg.accessToken = String(resDoc["accessToken"] | "");
   cfg.refreshToken = String(resDoc["refreshToken"] | "");
   cfg.accessTokenExpiresAt = resDoc["accessTokenExpiresAt"] | 0LL;
+  cfg.setupCode = "";
   storageSaveCredentials(cfg);
 
   outStatus = "approved";

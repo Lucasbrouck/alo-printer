@@ -1,8 +1,27 @@
 #include "storage.h"
 #include "config.h"
 #include <Preferences.h>
+#include <esp_system.h>
 
 static const char* NVS_NAMESPACE = "aloprinter";
+static const char SETUP_CODE_ALPHABET[] = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+
+static String generateSetupCode() {
+  char raw[8];
+  for (int i = 0; i < 6; i++) {
+    raw[i] = SETUP_CODE_ALPHABET[esp_random() % 32];
+  }
+  char out[8];
+  out[0] = raw[0];
+  out[1] = raw[1];
+  out[2] = raw[2];
+  out[3] = '-';
+  out[4] = raw[3];
+  out[5] = raw[4];
+  out[6] = raw[5];
+  out[7] = '\0';
+  return String(out);
+}
 
 void storageLoad(AgentConfig& cfg) {
   Preferences prefs;
@@ -14,6 +33,7 @@ void storageLoad(AgentConfig& cfg) {
   cfg.preferredFormat = prefs.getString("fmt", ALO_DEFAULT_FORMAT);
   cfg.escposMode = prefs.getString("emode", ALO_DEFAULT_ESCPOS_MODE);
 
+  cfg.setupCode = prefs.getString("setupCd", "");
   cfg.agentId = prefs.getString("agentId", "");
   cfg.tenantId = prefs.getString("tenantId", "");
   cfg.label = prefs.getString("label", "");
@@ -22,6 +42,15 @@ void storageLoad(AgentConfig& cfg) {
   cfg.accessTokenExpiresAt = prefs.getLong64("accExp", 0);
 
   prefs.end();
+
+  if (!cfg.isPaired() && cfg.setupCode.length() == 0) {
+    cfg.setupCode = generateSetupCode();
+    Preferences writePrefs;
+    writePrefs.begin(NVS_NAMESPACE, false);
+    writePrefs.putString("setupCd", cfg.setupCode);
+    writePrefs.end();
+    Serial.printf("[NVS] Novo codigo de configuracao gerado: %s\n", cfg.setupCode.c_str());
+  }
 
   if (cfg.brokerUrl.length() == 0) {
     cfg.brokerUrl = ALO_DEFAULT_BROKER_URL;
@@ -51,6 +80,7 @@ void storageSaveWifi(const AgentConfig& cfg) {
 void storageSaveCredentials(const AgentConfig& cfg) {
   Preferences prefs;
   prefs.begin(NVS_NAMESPACE, false);
+  prefs.remove("setupCd");
   prefs.putString("agentId", cfg.agentId);
   prefs.putString("tenantId", cfg.tenantId);
   prefs.putString("label", cfg.label);
@@ -67,6 +97,7 @@ void storageClearPairing(AgentConfig& cfg) {
   cfg.accessToken = "";
   cfg.refreshToken = "";
   cfg.accessTokenExpiresAt = 0;
+  cfg.setupCode = generateSetupCode();
 
   Preferences prefs;
   prefs.begin(NVS_NAMESPACE, false);
@@ -76,6 +107,7 @@ void storageClearPairing(AgentConfig& cfg) {
   prefs.remove("accTok");
   prefs.remove("refTok");
   prefs.remove("accExp");
+  prefs.putString("setupCd", cfg.setupCode);
   prefs.end();
 }
 

@@ -969,4 +969,63 @@ describe("Alô Printer — E2E Functional & Security Suite", () => {
       await broker.close();
     }
   });
+
+  it("17. Pre-approved ESP32 setup code pairs instantly when device connects to Wi-Fi later", async () => {
+    const broker = createBrokerServer({ port: 0, host: "127.0.0.1" });
+    const { baseUrl } = await broker.listen();
+
+    try {
+      const code = "K7M-4P2";
+      // User approves code in SaaS BEFORE the ESP32 even connects to Wi-Fi!
+      const preRes = await fetch(`${baseUrl}/api/agents/pair/approve`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Demo-Tenant-Token": MATRIZ_TOKEN,
+        },
+        body: JSON.stringify({ userCode: code, label: "Balcão ESP32 Pre-Aprovado" }),
+      });
+      assert.equal(preRes.status, 200);
+      const preBody = (await preRes.json()) as { ok: boolean; preApproved: boolean; userCode: string };
+      assert.equal(preBody.ok, true);
+      assert.equal(preBody.preApproved, true);
+      assert.equal(preBody.userCode, code);
+
+      // Invalid format must still be rejected with 404
+      const badRes = await fetch(`${baseUrl}/api/agents/pair/approve`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Demo-Tenant-Token": MATRIZ_TOKEN,
+        },
+        body: JSON.stringify({ userCode: "BADCODE1", label: "Invalido" }),
+      });
+      assert.equal(badRes.status, 404);
+
+      // Later, ESP32 finishes connecting to Wi-Fi and registers with its preferredUserCode
+      const initRes = await fetch(`${baseUrl}/api/agents/pair/init`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          hostname: "ESP32-S3-PRE",
+          platform: "esp32-s3",
+          version: "0.6.0-esp32",
+          preferredUserCode: code,
+        }),
+      });
+      assert.equal(initRes.status, 201);
+      const initBody = (await initRes.json()) as { deviceCode: string; userCode: string };
+      assert.equal(initBody.userCode, code);
+
+      // First poll immediately returns approved credentials!
+      const poll = await pollPairingOnce(baseUrl, initBody.deviceCode);
+      assert.equal(poll.status, "approved");
+      assert.equal(poll.credentials.label, "Balcão ESP32 Pre-Aprovado");
+      assert.ok(poll.credentials.agentId);
+      assert.ok(poll.credentials.accessToken);
+      assert.ok(poll.credentials.refreshToken);
+    } finally {
+      await broker.close();
+    }
+  });
 });

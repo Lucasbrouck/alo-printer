@@ -199,6 +199,7 @@ export const PairInitRequestSchema = z.object({
   hostname: z.string().min(1).max(120),
   platform: z.string().min(1).max(40),
   version: z.string().min(1).max(40).default("0.1.0"),
+  preferredUserCode: z.string().trim().min(6).max(12).optional(),
 });
 
 export const PairApproveRequestSchema = z.object({

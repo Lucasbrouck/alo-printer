@@ -36,6 +36,15 @@ export interface PairingSession {
   issuedAgentId?: string;
 }
 
+export interface PreApprovedPairing {
+  userCode: string;
+  tenantId: string;
+  label: string;
+  actor: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
 export interface AgentRecord {
   agentId: string;
   tenantId: string;
@@ -110,6 +119,7 @@ export class BrokerStore {
   private readonly tenantsById = new Map<string, TenantRecord>();
   private readonly pairingByDeviceCode = new Map<string, PairingSession>();
   private readonly pairingByUserCode = new Map<string, PairingSession>();
+  private readonly preApprovedByUserCode = new Map<string, PreApprovedPairing>();
   private readonly agents = new Map<string, AgentRecord>();
   private readonly agentIdByRefreshHash = new Map<string, string>();
   private readonly jobs = new Map<string, PrintJobRecord>();
@@ -180,12 +190,27 @@ export class BrokerStore {
     hostname: string;
     platform: string;
     version: string;
+    preferredUserCode?: string;
   }): PairingSession {
     this.sweepExpiredPairings();
 
-    let userCode = generateUserCode();
-    while (this.pairingByUserCode.has(userCode)) {
+    let userCode = "";
+    if (input.preferredUserCode) {
+      const normalized = normalizeUserCode(input.preferredUserCode);
+      if (/^[A-Z0-9]{3}-[A-Z0-9]{3}$/.test(normalized)) {
+        const existing = this.pairingByUserCode.get(normalized);
+        if (existing && existing.status === "pending") {
+          this.deletePairing(existing);
+        }
+        userCode = normalized;
+      }
+    }
+
+    if (!userCode) {
       userCode = generateUserCode();
+      while (this.pairingByUserCode.has(userCode)) {
+        userCode = generateUserCode();
+      }
     }
 
     const session: PairingSession = {
@@ -199,6 +224,27 @@ export class BrokerStore {
       status: "pending",
     };
 
+    const preApproved = this.preApprovedByUserCode.get(userCode);
+    if (preApproved && Date.now() <= preApproved.expiresAt) {
+      this.preApprovedByUserCode.delete(userCode);
+      session.status = "approved";
+      session.approvedTenantId = preApproved.tenantId;
+      session.approvedLabel = preApproved.label;
+      session.approvedBy = preApproved.actor;
+
+      this.audit({
+        tenantId: preApproved.tenantId,
+        actor: preApproved.actor,
+        action: "PAIRING_PREAPPROVED_MATCHED",
+        meta: {
+          userCode: session.userCode,
+          hostname: session.hostname,
+          platform: session.platform,
+          label: preApproved.label,
+        },
+      });
+    }
+
     this.pairingByDeviceCode.set(session.deviceCode, session);
     this.pairingByUserCode.set(session.userCode, session);
     return session;
@@ -209,11 +255,37 @@ export class BrokerStore {
     tenantId: string;
     label: string;
     actor: string;
-  }): { ok: true; session: PairingSession } | { ok: false; reason: "not_found" | "expired" | "already_used" } {
+  }):
+    | { ok: true; preApproved: false; session: PairingSession }
+    | { ok: true; preApproved: true; userCode: string; label: string }
+    | { ok: false; reason: "not_found" | "expired" | "already_used" } {
     this.sweepExpiredPairings();
     const normalized = normalizeUserCode(input.userCode);
     const session = this.pairingByUserCode.get(normalized);
     if (!session) {
+      // Allow 10-minute pre-approval when a device displays its pairing code
+      // before its Wi-Fi finishes connecting (e.g., ESP32 captive portal).
+      if (/^[A-Z0-9]{3}-[A-Z0-9]{3}$/.test(normalized)) {
+        const now = Date.now();
+        this.preApprovedByUserCode.set(normalized, {
+          userCode: normalized,
+          tenantId: input.tenantId,
+          label: input.label,
+          actor: input.actor,
+          createdAt: now,
+          expiresAt: now + Math.max(this.pairCodeTtlMs, 600_000),
+        });
+        this.audit({
+          tenantId: input.tenantId,
+          actor: input.actor,
+          action: "PAIRING_PREAPPROVED",
+          meta: {
+            userCode: normalized,
+            label: input.label,
+          },
+        });
+        return { ok: true, preApproved: true, userCode: normalized, label: input.label };
+      }
       return { ok: false, reason: "not_found" };
     }
     if (Date.now() > session.expiresAt) {
@@ -241,7 +313,7 @@ export class BrokerStore {
       },
     });
 
-    return { ok: true, session };
+    return { ok: true, preApproved: false, session };
   }
 
   pollPairing(
@@ -546,6 +618,11 @@ export class BrokerStore {
     for (const session of this.pairingByDeviceCode.values()) {
       if (now > session.expiresAt) {
         this.deletePairing(session);
+      }
+    }
+    for (const [code, pre] of this.preApprovedByUserCode.entries()) {
+      if (now > pre.expiresAt) {
+        this.preApprovedByUserCode.delete(code);
       }
     }
   }
