@@ -161,14 +161,15 @@ function wrapPngAsIco(pngBuf, size) {
 }
 
 await fs.mkdir(assetsDir, { recursive: true });
+const icon512 = renderPrinterIconPng(512);
 const icon256 = renderPrinterIconPng(256);
 const tray32 = renderPrinterIconPng(32);
 const iconIco = wrapPngAsIco(icon256, 256);
 
-await fs.writeFile(path.join(assetsDir, "icon.png"), icon256);
+await fs.writeFile(path.join(assetsDir, "icon.png"), icon512);
 await fs.writeFile(path.join(assetsDir, "tray.png"), tray32);
 await fs.writeFile(path.join(assetsDir, "icon.ico"), iconIco);
 
 console.log(
-  `[icons] Generated icon.png (${icon256.length}B), tray.png (${tray32.length}B), icon.ico (${iconIco.length}B)`
+  `[icons] Generated icon.png 512x512 (${icon512.length}B), tray.png (${tray32.length}B), icon.ico (${iconIco.length}B)`
 );
