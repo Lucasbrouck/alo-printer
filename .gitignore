@@ -1,6 +1,8 @@
 node_modules/
 dist/
 dist-release/
+desktop/stage/
+release-artifacts/
 .env
 .env.*
 .alo-printer-data/
