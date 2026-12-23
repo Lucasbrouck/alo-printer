@@ -111,11 +111,19 @@ function syncPrinterDropdown() {
   }
 
   els.printPrinter.innerHTML = agent.printers
-    .map((p) => `<option value="${escapeHtml(p.name)}">${escapeHtml(p.name)}</option>`)
+    .map((p) => {
+      const isDefault = agent.defaultLabelPrinter && p.name === agent.defaultLabelPrinter;
+      return `<option value="${escapeHtml(p.name)}">${isDefault ? "★ " : ""}${escapeHtml(p.name)}${isDefault ? " (Etiquetas padrão)" : ""}</option>`;
+    })
     .join("");
 
   if (agent.printers.some((p) => p.name === prevPrinter)) {
     els.printPrinter.value = prevPrinter;
+  } else if (
+    agent.defaultLabelPrinter &&
+    agent.printers.some((p) => p.name === agent.defaultLabelPrinter)
+  ) {
+    els.printPrinter.value = agent.defaultLabelPrinter;
   }
 }
 
@@ -276,7 +284,10 @@ function renderAgents(agents) {
       const badgeClass = a.revokedAt ? "revoked" : a.online ? "online" : "offline";
       const badgeText = a.revokedAt ? "Revogado" : a.online ? "Online" : "Offline";
       const printers = (a.printers || [])
-        .map((p) => `<span class="printer-tag">${escapeHtml(p.name)}</span>`)
+        .map((p) => {
+          const isDefault = a.defaultLabelPrinter && p.name === a.defaultLabelPrinter;
+          return `<span class="printer-tag"${isDefault ? ' style="border-color:rgba(34,197,94,0.6);color:#86efac"' : ""}>${isDefault ? "★ " : ""}${escapeHtml(p.name)}</span>`;
+        })
         .join("");
 
       return `

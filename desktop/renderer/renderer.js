@@ -15,12 +15,17 @@ const els = {
   statusEmoji: document.getElementById("statusEmoji"),
   statusTitle: document.getElementById("statusTitle"),
   statusDesc: document.getElementById("statusDesc"),
-  stationLabel: document.getElementById("stationLabel"),
+  minimizeTrayBtn: document.getElementById("minimizeTrayBtn"),
   updateReadyCard: document.getElementById("updateReadyCard"),
   updateReadyTitle: document.getElementById("updateReadyTitle"),
   restartNowBtn: document.getElementById("restartNowBtn"),
-  printersList: document.getElementById("printersList"),
+  labelPrinterSelect: document.getElementById("labelPrinterSelect"),
+  printerSavedPill: document.getElementById("printerSavedPill"),
+  testPrintMsg: document.getElementById("testPrintMsg"),
+  printTestBtn: document.getElementById("printTestBtn"),
   refreshPrintersBtn: document.getElementById("refreshPrintersBtn"),
+  autoStartToggle: document.getElementById("autoStartToggle"),
+  autoStartDesc: document.getElementById("autoStartDesc"),
   jobsList: document.getElementById("jobsList"),
   updateStatusText: document.getElementById("updateStatusText"),
   checkUpdateBtn: document.getElementById("checkUpdateBtn"),
@@ -35,6 +40,7 @@ const els = {
 };
 
 let currentPairExpiresAt = null;
+let savedPillTimer = null;
 
 function setVisible(targetView) {
   els.connectingView.classList.toggle("hidden", targetView !== "connecting");
@@ -49,6 +55,14 @@ function escapeText(value) {
   return div.innerHTML;
 }
 
+function flashSavedPill() {
+  els.printerSavedPill.classList.remove("hidden");
+  clearTimeout(savedPillTimer);
+  savedPillTimer = setTimeout(() => {
+    els.printerSavedPill.classList.add("hidden");
+  }, 2500);
+}
+
 function formatPairCountdown() {
   if (!currentPairExpiresAt) {
     els.pairTimer.textContent = "";
@@ -61,24 +75,35 @@ function formatPairCountdown() {
     remainingSec > 0 ? `Expira em ${min}:${sec}` : "Código expirado";
 }
 
-function renderPrinters(printers) {
+function renderPrinterSelector(printers, selectedLabelPrinter) {
   if (!printers || printers.length === 0) {
-    els.printersList.innerHTML = `<li class="empty">Nenhuma impressora detectada neste computador ainda.</li>`;
+    els.labelPrinterSelect.innerHTML = `<option value="">Nenhuma impressora encontrada</option>`;
+    els.labelPrinterSelect.disabled = true;
+    els.printTestBtn.disabled = true;
     return;
   }
-  els.printersList.innerHTML = printers
-    .map(
-      (p) => `
-      <li class="item-row">
-        <div class="item-main">
-          <span class="item-name">🖨️ ${escapeText(p.name)}</span>
-          <span class="item-sub">${escapeText(p.driver || "Impressora do sistema")}</span>
-        </div>
-        <span class="status-chip ok">Pronta</span>
-      </li>
-    `
-    )
-    .join("");
+
+  els.labelPrinterSelect.disabled = false;
+  const options = [
+    `<option value="">Selecione sua impressora de etiquetas...</option>`,
+    ...printers.map(
+      (p) =>
+        `<option value="${escapeText(p.name)}"${p.name === selectedLabelPrinter ? " selected" : ""}>${escapeText(p.name)}</option>`
+    ),
+  ];
+
+  // Keep saved printer visible even if momentarily unplugged
+  if (
+    selectedLabelPrinter &&
+    !printers.some((p) => p.name === selectedLabelPrinter)
+  ) {
+    options.push(
+      `<option value="${escapeText(selectedLabelPrinter)}" selected>${escapeText(selectedLabelPrinter)} (não detectada)</option>`
+    );
+  }
+
+  els.labelPrinterSelect.innerHTML = options.join("");
+  els.printTestBtn.disabled = !selectedLabelPrinter;
 }
 
 function statusChipForJob(status) {
@@ -122,7 +147,7 @@ function renderUpdate(updateStatus, version) {
   if (updateStatus.state === "staged_for_restart") {
     els.updateReadyCard.classList.remove("hidden");
     els.updateReadyTitle.textContent = `Nova versão (${updateStatus.stagedVersion}) pronta!`;
-    els.updateStatusText.textContent = `Atualização baixada com segurança. Aplica ao reiniciar.`;
+    els.updateStatusText.textContent = "Atualização baixada com segurança. Aplica ao reiniciar.";
     return;
   }
 
@@ -138,7 +163,7 @@ function renderUpdate(updateStatus, version) {
 
 function render(state) {
   els.hostText.textContent = state.hostname || "Este computador";
-  els.versionPill.textContent = `v${state.version || "0.2.0"}`;
+  els.versionPill.textContent = `v${state.version || "0.3.0"}`;
   currentPairExpiresAt = state.pairExpiresAt || null;
 
   if (state.phase === "connecting") {
@@ -161,10 +186,15 @@ function render(state) {
       ? "Tudo pronto para imprimir!"
       : "Reconectando automaticamente...";
     els.statusDesc.innerHTML = isOnline
-      ? `Conectado como <strong>${escapeText(state.label || state.hostname)}</strong>. Pode fechar esta janela — o app continua perto do relógio.`
-      : `Sem internet ou servidor temporariamente indisponível. Tentando voltar sozinho...`;
+      ? `Conectado como <strong>${escapeText(state.label || state.hostname)}</strong>.`
+      : "Sem internet ou servidor temporariamente indisponível. Tentando voltar sozinho...";
 
-    renderPrinters(state.printers);
+    renderPrinterSelector(state.printers, state.selectedLabelPrinter);
+    els.autoStartToggle.checked = Boolean(state.autoStartEnabled);
+    els.autoStartDesc.textContent = state.autoStartEnabled
+      ? `Ativado: abre silenciosamente perto do relógio ao ligar o ${state.autoStartPlatformLabel || "computador"}.`
+      : `Desativado: você precisará abrir o Alô Printer manualmente ao ligar o ${state.autoStartPlatformLabel || "computador"}.`;
+
     renderJobs(state.recentJobs);
     renderUpdate(state.updateStatus, state.version);
     setVisible("connected");
@@ -191,15 +221,42 @@ els.copyCodeBtn.addEventListener("click", async () => {
   }
 });
 
+els.minimizeTrayBtn.addEventListener("click", () => api.minimizeToTray());
 els.openSitePairBtn.addEventListener("click", () => api.openDashboard());
 els.openSiteConnectedBtn.addEventListener("click", () => api.openDashboard());
+
+els.labelPrinterSelect.addEventListener("change", async () => {
+  const chosen = els.labelPrinterSelect.value || null;
+  await api.setLabelPrinter(chosen);
+  flashSavedPill();
+  els.testPrintMsg.textContent = chosen
+    ? `Impressora padrão definida: ${chosen}. Clique em "Imprimir etiqueta de teste" para confirmar.`
+    : "Selecione a impressora onde suas etiquetas saem.";
+});
+
+els.printTestBtn.addEventListener("click", async () => {
+  els.printTestBtn.disabled = true;
+  els.printTestBtn.textContent = "Imprimindo...";
+  const res = await api.printTestLabel();
+  if (res.ok) {
+    els.testPrintMsg.textContent = "✅ Etiqueta de teste enviada! Confira se saiu certinha.";
+  } else {
+    els.testPrintMsg.textContent = `⚠️ ${res.error || "Não foi possível imprimir o teste."}`;
+  }
+  els.printTestBtn.textContent = "Imprimir etiqueta de teste";
+  els.printTestBtn.disabled = !els.labelPrinterSelect.value;
+});
 
 els.refreshPrintersBtn.addEventListener("click", async () => {
   els.refreshPrintersBtn.textContent = "Atualizando...";
   await api.refreshPrinters();
   setTimeout(() => {
-    els.refreshPrintersBtn.textContent = "Atualizar";
+    els.refreshPrintersBtn.textContent = "Atualizar lista";
   }, 800);
+});
+
+els.autoStartToggle.addEventListener("change", async () => {
+  await api.setAutoStart(els.autoStartToggle.checked);
 });
 
 els.checkUpdateBtn.addEventListener("click", () => api.checkUpdate());

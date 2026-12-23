@@ -74,7 +74,13 @@ export const AgentHelloMessageSchema = z.object({
   platform: z.string().min(1).max(40),
   arch: z.string().max(40).optional(),
   printers: z.array(PrinterInfoSchema).max(200),
+  defaultLabelPrinter: z.string().min(1).max(200).nullable().optional(),
   updateStatus: AgentUpdateStatusSchema.optional(),
+});
+
+export const AgentPreferencesMessageSchema = z.object({
+  type: z.literal("agent.preferences"),
+  defaultLabelPrinter: z.string().min(1).max(200).nullable(),
 });
 
 export const AgentUpdateStatusMessageSchema = z.object({
@@ -85,6 +91,7 @@ export const AgentUpdateStatusMessageSchema = z.object({
 export const AgentPrintersMessageSchema = z.object({
   type: z.literal("agent.printers"),
   printers: z.array(PrinterInfoSchema).max(200),
+  defaultLabelPrinter: z.string().min(1).max(200).nullable().optional(),
 });
 
 export const AgentJobStatusMessageSchema = z.object({
@@ -102,6 +109,7 @@ export const PingMessageSchema = z.object({
 export const AgentToBrokerMessageSchema = z.discriminatedUnion("type", [
   AgentHelloMessageSchema,
   AgentPrintersMessageSchema,
+  AgentPreferencesMessageSchema,
   AgentJobStatusMessageSchema,
   AgentUpdateStatusMessageSchema,
   PingMessageSchema,
@@ -170,7 +178,7 @@ export type LabelPayload = z.infer<typeof LabelPayloadSchema>;
 
 export const CreatePrintJobRequestSchema = z.object({
   agentId: z.string().uuid(),
-  printerName: z.string().min(1).max(200),
+  printerName: z.string().min(1).max(200).optional(),
   copies: z.number().int().min(1).max(50).default(1),
   scaleMode: ScaleModeSchema.default("noscale"),
   label: LabelPayloadSchema,

@@ -9,6 +9,9 @@ export interface DesktopStateSnapshot {
   userCode?: string;
   pairExpiresAt?: number;
   printers: Array<{ name: string; driver?: string; status?: string }>;
+  selectedLabelPrinter: string | null;
+  autoStartEnabled: boolean;
+  autoStartPlatformLabel: string;
   recentJobs: Array<{
     jobId: string;
     printerName: string;
@@ -25,7 +28,6 @@ export interface DesktopStateSnapshot {
     error?: string;
   };
   errorMessage?: string;
-  copiedCode?: boolean;
 }
 
 contextBridge.exposeInMainWorld("aloPrinter", {
@@ -40,6 +42,13 @@ contextBridge.exposeInMainWorld("aloPrinter", {
   copyPairingCode: (): Promise<boolean> => ipcRenderer.invoke("alo:copy-code"),
   openDashboard: (): Promise<void> => ipcRenderer.invoke("alo:open-dashboard"),
   refreshPrinters: (): Promise<void> => ipcRenderer.invoke("alo:refresh-printers"),
+  setLabelPrinter: (printerName: string | null): Promise<void> =>
+    ipcRenderer.invoke("alo:set-label-printer", printerName),
+  printTestLabel: (): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke("alo:print-test-label"),
+  setAutoStart: (enabled: boolean): Promise<boolean> =>
+    ipcRenderer.invoke("alo:set-autostart", enabled),
+  minimizeToTray: (): Promise<void> => ipcRenderer.invoke("alo:minimize-to-tray"),
   checkUpdate: (): Promise<void> => ipcRenderer.invoke("alo:check-update"),
   restartNow: (): Promise<void> => ipcRenderer.invoke("alo:restart-now"),
   unpairDevice: (): Promise<void> => ipcRenderer.invoke("alo:unpair"),

@@ -43,6 +43,7 @@ export interface AgentRecord {
   platform: string;
   version: string;
   printers: PrinterInfo[];
+  defaultLabelPrinter?: string | null;
   updateStatus?: AgentUpdateStatus;
   online: boolean;
   createdAt: number;
@@ -431,6 +432,7 @@ export class BrokerStore {
       hostname: string;
       platform: string;
       printers: PrinterInfo[];
+      defaultLabelPrinter?: string | null;
       updateStatus?: AgentUpdateStatus;
     }
   ): void {
@@ -440,11 +442,21 @@ export class BrokerStore {
     agent.hostname = info.hostname;
     agent.platform = info.platform;
     agent.printers = info.printers;
+    if (info.defaultLabelPrinter !== undefined) {
+      agent.defaultLabelPrinter = info.defaultLabelPrinter;
+    }
     if (info.updateStatus) {
       agent.updateStatus = info.updateStatus;
     }
     agent.lastSeenAt = Date.now();
     agent.online = true;
+  }
+
+  updateAgentDefaultPrinter(agentId: string, printerName: string | null): void {
+    const agent = this.agents.get(agentId);
+    if (!agent) return;
+    agent.defaultLabelPrinter = printerName;
+    agent.lastSeenAt = Date.now();
   }
 
   updateAgentUpdateStatus(agentId: string, updateStatus: AgentUpdateStatus): void {

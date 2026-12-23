@@ -429,8 +429,17 @@ export function createBrokerServer(
       return;
     }
 
+    const effectivePrinterName = printerName ?? agent.defaultLabelPrinter ?? undefined;
+    if (!effectivePrinterName) {
+      res.status(400).json({
+        error:
+          "Nenhuma impressora selecionada. Escolha a impressora de etiquetas no app Alô Printer ou no painel.",
+      });
+      return;
+    }
+
     // Validate printer strictly against OS-enumerated printers reported by the agent
-    const knownPrinter = agent.printers.some((p) => p.name === printerName);
+    const knownPrinter = agent.printers.some((p) => p.name === effectivePrinterName);
     if (!knownPrinter) {
       res.status(400).json({
         error: "Printer name not found in agent's registered OS printers",
@@ -439,7 +448,9 @@ export function createBrokerServer(
     }
 
     // Per-printer rate limit
-    const rl = printRateLimiter.consume(`${tenant.tenantId}:${agentId}:${printerName}`);
+    const rl = printRateLimiter.consume(
+      `${tenant.tenantId}:${agentId}:${effectivePrinterName}`
+    );
     if (!rl.allowed) {
       res.status(429).json({
         error: "Print rate limit exceeded for this printer",
@@ -470,7 +481,7 @@ export function createBrokerServer(
       jobId,
       tenantId: tenant.tenantId,
       agentId,
-      printerName,
+      printerName: effectivePrinterName,
       copies,
       scaleMode,
       sha256,
@@ -490,7 +501,11 @@ export function createBrokerServer(
       action: online ? "JOB_DISPATCHED" : "JOB_QUEUED_OFFLINE",
       agentId,
       jobId,
-      meta: { printerName, copies, size: `${label.widthMm}x${label.heightMm}mm` },
+      meta: {
+        printerName: effectivePrinterName,
+        copies,
+        size: `${label.widthMm}x${label.heightMm}mm`,
+      },
     });
 
     if (online) {
@@ -502,7 +517,7 @@ export function createBrokerServer(
       const msg: BrokerPrintJobMessage = {
         type: "print.job",
         jobId,
-        printerName,
+        printerName: effectivePrinterName,
         downloadUrl,
         sha256,
         copies,

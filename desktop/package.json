@@ -1,6 +1,6 @@
 {
   "name": "@alo-printer/desktop",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Alô Printer — Aplicativo desktop amigável com bandeja do sistema (zero terminal)",
   "author": "Alô Printer <suporte@aloprinter.local>",

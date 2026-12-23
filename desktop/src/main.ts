@@ -1,4 +1,7 @@
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import {
   app,
@@ -13,12 +16,19 @@ import {
 import { loadAgentConfig } from "../../agent/src/config.js";
 import { AloPrinterAgent, type AgentJobUiEvent } from "../../agent/src/client.js";
 import { initPairing, pollPairingOnce } from "../../agent/src/pairing.js";
-import { listLocalPrinters } from "../../agent/src/printers.js";
+import { listLocalPrinters, printPdfSilently } from "../../agent/src/printers.js";
 import { AgentUpdater } from "../../agent/src/updater.js";
 import { OsCredentialVault } from "../../agent/src/vault.js";
 import type { DesktopStateSnapshot } from "./preload.js";
+import { createTestLabelPdfBuffer } from "./testLabel.js";
+
+interface DesktopSettings {
+  selectedLabelPrinter: string | null;
+  autoStartEnabled: boolean;
+}
 
 const config = loadAgentConfig();
+const settingsPath = path.join(config.dataDir, "settings.json");
 const vault = new OsCredentialVault(config.dataDir);
 const updater = config.updatePublicKeyPem
   ? new AgentUpdater({
@@ -29,6 +39,8 @@ const updater = config.updatePublicKeyPem
     })
   : undefined;
 
+const startHidden = process.argv.includes("--hidden");
+
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let agent: AloPrinterAgent | null = null;
@@ -36,15 +48,89 @@ let pairPollTimer: NodeJS.Timeout | null = null;
 let isQuitting = false;
 let hasShownTrayHint = false;
 
+function getPlatformLabel(): string {
+  if (process.platform === "win32") return "Windows";
+  if (process.platform === "darwin") return "macOS";
+  return "Linux";
+}
+
 const state: DesktopStateSnapshot = {
   phase: "connecting",
   version: config.version,
   brokerUrl: config.brokerUrl,
   hostname: config.hostname,
   printers: [],
+  selectedLabelPrinter: null,
+  autoStartEnabled: true,
+  autoStartPlatformLabel: getPlatformLabel(),
   recentJobs: [],
   updateStatus: updater?.getStatus(),
 };
+
+async function loadSettings(): Promise<DesktopSettings> {
+  try {
+    const raw = await fs.readFile(settingsPath, "utf8");
+    const parsed = JSON.parse(raw) as Partial<DesktopSettings>;
+    return {
+      selectedLabelPrinter:
+        typeof parsed.selectedLabelPrinter === "string" && parsed.selectedLabelPrinter.trim()
+          ? parsed.selectedLabelPrinter.trim()
+          : null,
+      autoStartEnabled:
+        typeof parsed.autoStartEnabled === "boolean" ? parsed.autoStartEnabled : true,
+    };
+  } catch {
+    return {
+      selectedLabelPrinter: null,
+      autoStartEnabled: true,
+    };
+  }
+}
+
+async function saveSettings(next: DesktopSettings): Promise<void> {
+  await fs.mkdir(config.dataDir, { recursive: true });
+  await fs.writeFile(settingsPath, JSON.stringify(next, null, 2), "utf8");
+}
+
+async function applyAutoStartSetting(enabled: boolean): Promise<boolean> {
+  if (process.platform === "win32" || process.platform === "darwin") {
+    if (app.isPackaged) {
+      try {
+        app.setLoginItemSettings({
+          openAtLogin: enabled,
+          args: enabled ? ["--hidden"] : [],
+        });
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Linux XDG autostart desktop entry
+  try {
+    const autostartDir = path.join(os.homedir(), ".config", "autostart");
+    const desktopFile = path.join(autostartDir, "alo-printer.desktop");
+    if (enabled) {
+      await fs.mkdir(autostartDir, { recursive: true });
+      const content = [
+        "[Desktop Entry]",
+        "Type=Application",
+        "Name=Alô Printer",
+        `Exec="${process.execPath}" --hidden`,
+        "X-GNOME-Autostart-enabled=true",
+        "Terminal=false",
+        "",
+      ].join("\n");
+      await fs.writeFile(desktopFile, content, "utf8");
+    } else {
+      await fs.rm(desktopFile, { force: true });
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function resolveAsset(filename: string): string {
   return path.join(__dirname, "../assets", filename);
@@ -52,7 +138,10 @@ function resolveAsset(filename: string): string {
 
 function getTrayTooltip(): string {
   if (state.phase === "connected") {
-    return `Alô Printer — Pronto para imprimir (${state.label ?? state.hostname})`;
+    const printerSuffix = state.selectedLabelPrinter
+      ? ` · ${state.selectedLabelPrinter}`
+      : "";
+    return `Alô Printer — Pronto (${state.label ?? state.hostname})${printerSuffix}`;
   }
   if (state.phase === "pairing") {
     return "Alô Printer — Aguardando conexão";
@@ -68,7 +157,7 @@ function updateTrayMenu(): void {
   tray.setToolTip(getTrayTooltip());
   const statusLabel =
     state.phase === "connected"
-      ? `● Pronto (${state.printers.length} impressora${state.printers.length === 1 ? "" : "s"})`
+      ? `● Pronto${state.selectedLabelPrinter ? ` (${state.selectedLabelPrinter})` : ""}`
       : state.phase === "pairing"
         ? `○ Aguardando código ${state.userCode ?? ""}`
         : state.phase === "reconnecting"
@@ -127,7 +216,7 @@ function patchState(partial: Partial<DesktopStateSnapshot>): void {
 
 function showWindow(): void {
   if (!mainWindow) {
-    createWindow();
+    createWindow(true);
     return;
   }
   if (mainWindow.isMinimized()) {
@@ -212,7 +301,8 @@ async function startPairingFlow(): Promise<void> {
           stopPairingPoll();
           patchState({
             phase: "error",
-            errorMessage: "O código expirou. Clique em \"Gerar novo código\" para tentar novamente.",
+            errorMessage:
+              'O código expirou. Clique em "Gerar novo código" para tentar novamente.',
           });
           return;
         }
@@ -225,7 +315,8 @@ async function startPairingFlow(): Promise<void> {
           stopPairingPoll();
           patchState({
             phase: "error",
-            errorMessage: "O código expirou. Gere um novo código para conectar este computador.",
+            errorMessage:
+              "O código expirou. Gere um novo código para conectar este computador.",
           });
         }
       } catch {
@@ -296,25 +387,26 @@ async function startConnectedAgent(): Promise<void> {
         app.quit();
       },
     },
-    updater
+    updater,
+    state.selectedLabelPrinter
   );
 
   agent = nextAgent;
   await nextAgent.start();
 }
 
-function createWindow(): void {
+function createWindow(showOnCreate: boolean): void {
   const iconImg = nativeImage.createFromPath(resolveAsset("icon.png"));
 
   mainWindow = new BrowserWindow({
-    width: 460,
-    height: 680,
-    minWidth: 400,
-    minHeight: 560,
+    width: 470,
+    height: 760,
+    minWidth: 410,
+    minHeight: 580,
     title: "Alô Printer",
     icon: iconImg,
     autoHideMenuBar: true,
-    show: true,
+    show: showOnCreate,
     backgroundColor: "#f4f7fb",
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
@@ -338,7 +430,7 @@ function createWindow(): void {
       if (!hasShownTrayHint && process.platform === "win32" && tray) {
         hasShownTrayHint = true;
         tray.displayBalloon({
-          title: "Alô Printer continua funcionando",
+          title: "Alô Printer continua rodando em segundo plano",
           content:
             "O aplicativo ficou minimizado perto do relógio para continuar imprimindo suas etiquetas automaticamente.",
         });
@@ -374,6 +466,83 @@ function registerIpc(): void {
       const printers = await listLocalPrinters().catch(() => []);
       patchState({ printers });
     }
+  });
+  ipcMain.handle("alo:set-label-printer", async (_event, rawName: unknown) => {
+    const cleaned =
+      typeof rawName === "string" && rawName.trim().length > 0
+        ? rawName.trim().slice(0, 200)
+        : null;
+    await saveSettings({
+      selectedLabelPrinter: cleaned,
+      autoStartEnabled: state.autoStartEnabled,
+    });
+    patchState({ selectedLabelPrinter: cleaned });
+    agent?.setDefaultLabelPrinter(cleaned);
+  });
+  ipcMain.handle("alo:print-test-label", async () => {
+    const targetPrinter = state.selectedLabelPrinter;
+    if (!targetPrinter) {
+      return {
+        ok: false,
+        error: "Escolha uma impressora de etiquetas na lista acima primeiro.",
+      };
+    }
+
+    const jobId = crypto.randomUUID();
+    const tempPdfPath = path.join(os.tmpdir(), `alo-test-${jobId}.pdf`);
+    addOrUpdateJobEvent({
+      jobId,
+      printerName: targetPrinter,
+      copies: 1,
+      status: "printing",
+      ts: Date.now(),
+    });
+
+    try {
+      const pdfBytes = createTestLabelPdfBuffer(targetPrinter);
+      await fs.writeFile(tempPdfPath, pdfBytes, { mode: 0o600 });
+      await printPdfSilently({
+        printerName: targetPrinter,
+        pdfPath: tempPdfPath,
+        copies: 1,
+        scaleMode: "noscale",
+        dryRun: config.dryRun,
+      });
+      addOrUpdateJobEvent({
+        jobId,
+        printerName: targetPrinter,
+        copies: 1,
+        status: "printed",
+        ts: Date.now(),
+      });
+      return { ok: true };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Erro ao imprimir etiqueta de teste";
+      addOrUpdateJobEvent({
+        jobId,
+        printerName: targetPrinter,
+        copies: 1,
+        status: "failed",
+        error: message.slice(0, 200),
+        ts: Date.now(),
+      });
+      return { ok: false, error: message };
+    } finally {
+      await fs.rm(tempPdfPath, { force: true }).catch(() => undefined);
+    }
+  });
+  ipcMain.handle("alo:set-autostart", async (_event, enabled: unknown) => {
+    const flag = Boolean(enabled);
+    const ok = await applyAutoStartSetting(flag);
+    await saveSettings({
+      selectedLabelPrinter: state.selectedLabelPrinter,
+      autoStartEnabled: flag,
+    });
+    patchState({ autoStartEnabled: flag });
+    return ok;
+  });
+  ipcMain.handle("alo:minimize-to-tray", () => {
+    mainWindow?.hide();
   });
   ipcMain.handle("alo:check-update", async () => {
     await triggerUpdateCheck();
@@ -417,14 +586,12 @@ if (!gotLock) {
   });
 
   app.whenReady().then(async () => {
-    // Auto-start cleanly on Windows/macOS login when packaged
-    if (app.isPackaged && (process.platform === "win32" || process.platform === "darwin")) {
-      try {
-        app.setLoginItemSettings({ openAtLogin: true });
-      } catch {
-        // Non-fatal
-      }
-    }
+    const savedSettings = await loadSettings();
+    state.selectedLabelPrinter = savedSettings.selectedLabelPrinter;
+    state.autoStartEnabled = savedSettings.autoStartEnabled;
+
+    // Ensure OS auto-start matches saved preference (defaults to ON so printing works after reboot)
+    await applyAutoStartSetting(savedSettings.autoStartEnabled);
 
     // Apply any verified staged update automatically on startup
     if (updater && config.autoUpdateEnabled) {
@@ -448,7 +615,7 @@ if (!gotLock) {
 
     registerIpc();
     createTray();
-    createWindow();
+    createWindow(!startHidden);
 
     const existingCreds = await vault.load().catch(() => null);
     if (existingCreds) {

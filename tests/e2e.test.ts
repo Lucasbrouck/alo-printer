@@ -232,8 +232,16 @@ describe("Alô Printer — E2E Functional & Security Suite", () => {
         return j?.status === "printed" ? j : null;
       });
 
-      // Verify zero temp PDF residue left on disk
-      await assert.rejects(() => fs.access(completed.tempPdfPath));
+      // Verify zero temp PDF residue left on disk (wait briefly for finally cleanup)
+      await waitFor(
+        () =>
+          fs
+            .access(completed.tempPdfPath)
+            .then(() => false)
+            .catch(() => true),
+        2_000,
+        25
+      );
     } finally {
       await setup.cleanup();
     }
@@ -664,6 +672,59 @@ describe("Alô Printer — E2E Functional & Security Suite", () => {
       assert.equal(okRestart.status, 200);
       const restarted = await waitFor(() => setup.getRestartedReason());
       assert.equal(restarted, "apply_update_test");
+    } finally {
+      await setup.cleanup();
+    }
+  });
+
+  it("14. Agent defaultLabelPrinter syncs to broker and allows printing without explicit printerName", async () => {
+    const setup = await createPairedTestSetup();
+    try {
+      const targetPrinter = setup.broker.store.getAgent(setup.credentials.agentId)!.printers[0]!.name;
+
+      // Without defaultLabelPrinter or explicit printerName -> 400
+      const missingPrinterRes = await fetch(`${setup.baseUrl}/api/print-jobs`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Demo-Tenant-Token": MATRIZ_TOKEN,
+        },
+        body: JSON.stringify({
+          agentId: setup.credentials.agentId,
+          copies: 1,
+          label: { title: "Sem impressora", widthMm: 60, heightMm: 40 },
+        }),
+      });
+      assert.equal(missingPrinterRes.status, 400);
+
+      // Select label printer in agent GUI -> syncs via agent.preferences
+      setup.agent.setDefaultLabelPrinter(targetPrinter);
+      await waitFor(() => {
+        const a = setup.broker.store.getAgent(setup.credentials.agentId);
+        return a?.defaultLabelPrinter === targetPrinter ? a : null;
+      });
+
+      // Now omit printerName -> prints cleanly to the selected label printer!
+      const res = await fetch(`${setup.baseUrl}/api/print-jobs`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Demo-Tenant-Token": MATRIZ_TOKEN,
+        },
+        body: JSON.stringify({
+          agentId: setup.credentials.agentId,
+          copies: 1,
+          label: { title: "Impressão 1-Clique", widthMm: 60, heightMm: 40 },
+        }),
+      });
+      assert.equal(res.status, 201);
+      const { job } = (await res.json()) as { job: { jobId: string; printerName: string } };
+      assert.equal(job.printerName, targetPrinter);
+
+      await waitFor(() => {
+        const j = setup.broker.store.getJob(job.jobId);
+        return j?.status === "printed" ? j : null;
+      });
     } finally {
       await setup.cleanup();
     }

@@ -20,7 +20,7 @@
           <p id="hostText" class="brand-sub">Carregando...</p>
         </div>
       </div>
-      <span id="versionPill" class="version-pill">v0.2.0</span>
+      <span id="versionPill" class="version-pill">v0.3.0</span>
     </header>
 
     <!-- Connecting / Loading View -->
@@ -70,8 +70,24 @@
         <div id="statusEmoji" class="banner-icon" aria-hidden="true">✅</div>
         <div>
           <h2 id="statusTitle">Tudo pronto para imprimir!</h2>
-          <p id="statusDesc">Conectado como <strong id="stationLabel">PC</strong>. Pode fechar esta janela — o ícone continua perto do relógio.</p>
+          <p id="statusDesc">Conectado como <strong id="stationLabel">PC</strong>.</p>
         </div>
+      </div>
+
+      <!-- Reassuring Background Running Notice -->
+      <div class="card info-card">
+        <div class="info-row">
+          <span class="info-emoji" aria-hidden="true">🟢</span>
+          <div class="info-copy">
+            <strong>Pode fechar esta janela!</strong>
+            <p class="muted small">
+              O Alô Printer continua rodando em segundo plano perto do relógio para imprimir suas etiquetas automaticamente.
+            </p>
+          </div>
+        </div>
+        <button id="minimizeTrayBtn" type="button" class="btn secondary small-btn full">
+          Minimizar para segundo plano
+        </button>
       </div>
 
       <!-- Update Ready Callout -->
@@ -85,15 +101,42 @@
         </button>
       </div>
 
-      <!-- Printers Card -->
+      <!-- Label Printer Selector Card -->
       <div class="card">
         <div class="card-head">
-          <h3>Impressoras encontradas</h3>
-          <button id="refreshPrintersBtn" type="button" class="btn link">Atualizar</button>
+          <h3>Escolha a impressora de etiquetas:</h3>
+          <span id="printerSavedPill" class="saved-pill hidden">Salvo ✓</span>
         </div>
-        <ul id="printersList" class="item-list">
-          <li class="empty">Procurando impressoras...</li>
-        </ul>
+        <select id="labelPrinterSelect" class="printer-select" aria-label="Escolha a impressora de etiquetas">
+          <option value="">Procurando impressoras...</option>
+        </select>
+        <p id="testPrintMsg" class="muted small" style="margin:8px 0 10px">
+          Essa impressora fica salva e pré-selecionada no site automaticamente.
+        </p>
+        <div class="printer-btn-row">
+          <button id="printTestBtn" type="button" class="btn primary small-btn">
+            Imprimir etiqueta de teste
+          </button>
+          <button id="refreshPrintersBtn" type="button" class="btn ghost small-btn">
+            Atualizar lista
+          </button>
+        </div>
+      </div>
+
+      <!-- Auto-Start Toggle Card -->
+      <div class="card compact">
+        <label class="toggle-row" for="autoStartToggle">
+          <div>
+            <strong class="small-title">Iniciar automaticamente ao ligar o computador</strong>
+            <p id="autoStartDesc" class="muted small" style="margin:2px 0 0">
+              Abre silenciosamente perto do relógio ao ligar o Windows.
+            </p>
+          </div>
+          <span class="switch">
+            <input id="autoStartToggle" type="checkbox" checked />
+            <span class="slider"></span>
+          </span>
+        </label>
       </div>
 
       <!-- Recent Jobs Card -->
@@ -106,7 +149,7 @@
         </ul>
       </div>
 
-      <!-- Updates & Footer Card -->
+      <!-- Updates Card -->
       <div class="card compact">
         <div class="card-head" style="margin-bottom:0">
           <div>

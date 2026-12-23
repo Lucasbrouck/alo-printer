@@ -162,8 +162,13 @@ export class WsGateway {
             hostname: msg.hostname,
             platform: msg.platform,
             printers: msg.printers,
+            defaultLabelPrinter: msg.defaultLabelPrinter,
             updateStatus: msg.updateStatus,
           });
+          break;
+        }
+        case "agent.preferences": {
+          this.store.updateAgentDefaultPrinter(agentId, msg.defaultLabelPrinter);
           break;
         }
         case "agent.update_status": {
@@ -188,6 +193,9 @@ export class WsGateway {
         }
         case "agent.printers": {
           this.store.updateAgentPrinters(agentId, msg.printers);
+          if (msg.defaultLabelPrinter !== undefined) {
+            this.store.updateAgentDefaultPrinter(agentId, msg.defaultLabelPrinter);
+          }
           break;
         }
         case "job.status": {

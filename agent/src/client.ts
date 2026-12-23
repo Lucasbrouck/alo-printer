@@ -74,13 +74,17 @@ export class AloPrinterAgent {
   private activeCreds: StoredCredentials | null = null;
   private activeJobsCount = 0;
   private restartPending = false;
+  private defaultLabelPrinter: string | null = null;
 
   constructor(
     private readonly config: AgentConfig,
     private readonly vault: CredentialVault,
     private readonly hooks: AgentEventHooks = {},
-    private readonly updater?: AgentUpdater
-  ) {}
+    private readonly updater?: AgentUpdater,
+    initialDefaultLabelPrinter: string | null = null
+  ) {
+    this.defaultLabelPrinter = initialDefaultLabelPrinter;
+  }
 
   async start(): Promise<void> {
     this.stopped = false;
@@ -139,6 +143,7 @@ export class AloPrinterAgent {
         platform: `${process.platform}-${process.arch}`,
         arch: process.arch,
         printers,
+        defaultLabelPrinter: this.defaultLabelPrinter,
         updateStatus,
       });
 
@@ -343,8 +348,20 @@ export class AloPrinterAgent {
     const printers = await this.safeListPrinters();
     this.lastPrinterSnapshot = JSON.stringify(printers);
     this.hooks.onPrintersChanged?.(printers);
-    this.send({ type: "agent.printers", printers });
+    this.send({
+      type: "agent.printers",
+      printers,
+      defaultLabelPrinter: this.defaultLabelPrinter,
+    });
     return printers;
+  }
+
+  setDefaultLabelPrinter(printerName: string | null): void {
+    this.defaultLabelPrinter = printerName;
+    this.send({
+      type: "agent.preferences",
+      defaultLabelPrinter: printerName,
+    });
   }
 
   async triggerUpdateCheck(): Promise<void> {
@@ -387,7 +404,11 @@ export class AloPrinterAgent {
       if (snapshot !== this.lastPrinterSnapshot) {
         this.lastPrinterSnapshot = snapshot;
         this.hooks.onPrintersChanged?.(printers);
-        this.send({ type: "agent.printers", printers });
+        this.send({
+          type: "agent.printers",
+          printers,
+          defaultLabelPrinter: this.defaultLabelPrinter,
+        });
       }
     }, this.config.printerRefreshIntervalMs);
     this.printerTimer.unref();
