@@ -37,6 +37,8 @@ static uint32_t connectStartMs = 0;
 static uint32_t lastPollMs = 0;
 static uint32_t lastInitRetryMs = 0;
 static uint32_t doneAtMs = 0;
+static volatile uint8_t lastWifiDisconnectReason = 0;
+static bool wifiEventsRegistered = false;
 
 static constexpr uint32_t CONNECT_DELAY_MS = 1500;
 static constexpr uint32_t DONE_GRACE_MS = 8000;
@@ -168,6 +170,20 @@ static void scanNetworksCache() {
   cachedNetworksHtml = items;
 }
 
+static String formatWifiDisconnectMessage(uint8_t reason) {
+  if (reason == 201) {
+    return "Rede não encontrada (ESP32 usa apenas Wi-Fi 2.4 GHz).";
+  }
+  if (reason == 15 || reason == 202 || reason == 204) {
+    return "Senha do Wi-Fi incorreta (código " + String(reason) + ").";
+  }
+  if (reason > 0) {
+    return "Falha ao conectar no Wi-Fi (código " + String(reason) +
+           "). Confira a senha e se a rede é 2.4 GHz.";
+  }
+  return "Não foi possível conectar no Wi-Fi. Confira a senha e se a rede é 2.4 GHz.";
+}
+
 static void startWifiBeginNow() {
   if (!activeCfg || !activeCfg->hasWifi()) {
     portalState = PortalState::ERROR;
@@ -176,9 +192,12 @@ static void startWifiBeginNow() {
     return;
   }
 
+  portalState = PortalState::CONNECTING_WIFI;
+  portalMessage = "Conectando em " + activeCfg->wifiSsid + "...";
   portalUserCode = getFactoryClaimCode();
   portalDeviceCode = "";
   portalWifiIp = "";
+  lastWifiDisconnectReason = 0;
   connectStartMs = millis();
 
   WiFi.disconnect(false, false);
@@ -419,9 +438,10 @@ static void handleConnect() {
     return;
   }
 
+  String oldSsid = activeCfg->wifiSsid;
   activeCfg->wifiSsid = ssid;
   String pass = webServer.arg("pass");
-  if (pass.length() > 0 || activeCfg->wifiPass.length() == 0) {
+  if (ssid != oldSsid || pass.length() > 0 || activeCfg->wifiPass.length() == 0) {
     activeCfg->wifiPass = pass;
   }
 
@@ -447,6 +467,8 @@ static void handleConnect() {
   portalState = PortalState::CONNECTING_WIFI;
   portalMessage = "Conectando em " + activeCfg->wifiSsid + "...";
   portalUserCode = getFactoryClaimCode();
+  lastWifiDisconnectReason = 0;
+  connectStartMs = millis();
 
   JsonDocument resp;
   resp["ok"] = true;
@@ -498,7 +520,17 @@ void wifiPortalBegin(AgentConfig& cfg, UiState& ui, bool autoConnectSavedWifi) {
   portalStationLabel = "";
   connectScheduledAtMs = 0;
 
+  WiFi.persistent(false);
   WiFi.mode(WIFI_AP_STA);
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(true);
+  if (!wifiEventsRegistered) {
+    wifiEventsRegistered = true;
+    WiFi.onEvent([](WiFiEvent_t /*event*/, WiFiEventInfo_t info) {
+      lastWifiDisconnectReason = info.wifi_sta_disconnected.reason;
+      Serial.printf("[PORTAL] STA desconectado (reason=%u)\n", lastWifiDisconnectReason);
+    }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  }
   scanNetworksCache();
 
   WiFi.softAP(ALO_SETUP_AP_SSID);
@@ -543,6 +575,10 @@ void wifiPortalLoop() {
 
   switch (portalState) {
     case PortalState::CONNECTING_WIFI: {
+      // Wait for the scheduled delay before checking Wi-Fi connection timeout
+      if (connectScheduledAtMs != 0) {
+        break;
+      }
       if (WiFi.status() == WL_CONNECTED) {
         portalWifiIp = WiFi.localIP().toString();
         Serial.printf("[PORTAL] Wi-Fi conectado! IP=%s\n", portalWifiIp.c_str());
@@ -558,8 +594,9 @@ void wifiPortalLoop() {
         syncUiFromPortal();
       } else if (millis() - connectStartMs > ALO_WIFI_CONNECT_TIMEOUT_MS) {
         portalState = PortalState::ERROR;
-        portalMessage = "Não foi possível conectar no Wi-Fi. Verifique a senha.";
-        Serial.println("[PORTAL] Timeout ao conectar no Wi-Fi.");
+        portalMessage = formatWifiDisconnectMessage(lastWifiDisconnectReason);
+        Serial.printf("[PORTAL] Timeout ao conectar no Wi-Fi (reason=%u).\n",
+                      lastWifiDisconnectReason);
         syncUiFromPortal();
       }
       break;

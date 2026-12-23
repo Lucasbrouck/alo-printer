@@ -7,7 +7,7 @@
 #endif
 
 // Firmware identity reported to the Alô Printer Broker
-#define ALO_FW_VERSION "0.8.0-esp32"
+#define ALO_FW_VERSION "0.8.1-esp32"
 #define ALO_PLATFORM_NAME "esp32-s3"
 
 // Fixed dedicated printer name so the user NEVER needs to pick a printer in the SaaS
@@ -59,7 +59,7 @@
 #define ALO_MAX_PAYLOAD_BYTES (512 * 1024)
 #define ALO_PAIR_POLL_INTERVAL_MS 2000
 #define ALO_HEARTBEAT_INTERVAL_MS 25000
-#define ALO_WIFI_CONNECT_TIMEOUT_MS 20000
+#define ALO_WIFI_CONNECT_TIMEOUT_MS 25000
 #define ALO_TOKEN_REFRESH_MARGIN_MS 60000
 #define ALO_USB_WRITE_TIMEOUT_MS 15000
 #define ALO_USB_CHUNK_BYTES 2048
