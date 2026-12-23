@@ -44,7 +44,7 @@ jobs:
             platform_key: win32-x64
             dist_script: dist:win
             artifact_glob: release-artifacts/alo-printer-setup-win32-x64.exe
-          - os: macos-latest
+          - os: macos-15-intel
             platform_key: darwin-arm64
             dist_script: dist:mac-arm64
             artifact_glob: release-artifacts/alo-printer-darwin-arm64.dmg

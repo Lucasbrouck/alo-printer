@@ -9,7 +9,7 @@ COPY broker/package.json ./broker/package.json
 COPY agent/package.json ./agent/package.json
 COPY desktop/package.json ./desktop/package.json
 
-RUN npm ci --workspace=shared --workspace=broker
+RUN npm ci --workspace=shared --workspace=broker --include-workspace-root
 
 COPY shared ./shared
 COPY broker ./broker
