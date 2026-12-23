@@ -433,14 +433,15 @@ bool usbPrinterPrintSelfTest(
 
   String body;
   if (formatMode == "tspl") {
-    body = "SIZE 60 mm, 40 mm\r\n";
-    body += "GAP 2 mm, 0 mm\r\n";
-    body += "SPEED 2\r\n";
-    body += "DENSITY 10\r\n";
+    body = "SIZE 60 mm,40 mm\r\n";
+    body += "GAP 3 mm,0 mm\r\n";
+    body += "SPEED 4\r\n";
+    body += "DENSITY 6\r\n";
+    body += "REFERENCE 0,0\r\n";
+    body += "OFFSET 0 mm\r\n";
     body += "SET TEAR ON\r\n";
     body += "DIRECTION 1\r\n";
     body += "CLS\r\n";
-    body += "BOX 12,12,468,308,3\r\n";
     body += "TEXT 28,28,\"3\",0,1,1,\"ALO PRINTER ESP32-S3\"\r\n";
     body += "TEXT 28,76,\"2\",0,1,1,\"Teste USB TSPL OK!\"\r\n";
     body += "TEXT 28,116,\"2\",0,1,1,\"IP: " + ipAddr + "\"\r\n";

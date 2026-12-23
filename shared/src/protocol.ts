@@ -73,6 +73,9 @@ export type PrintFormat = z.infer<typeof PrintFormatSchema>;
 export const EscposFeedModeSchema = z.enum(["gap", "continuous"]);
 export type EscposFeedMode = z.infer<typeof EscposFeedModeSchema>;
 
+export const TsplModeSchema = z.enum(["bitmap", "text"]);
+export type TsplMode = z.infer<typeof TsplModeSchema>;
+
 export const AgentHelloMessageSchema = z.object({
   type: z.literal("agent.hello"),
   version: z.string().min(1).max(40),
@@ -191,6 +194,11 @@ export const CreatePrintJobRequestSchema = z.object({
   scaleMode: ScaleModeSchema.default("noscale"),
   format: PrintFormatSchema.optional(),
   escposMode: EscposFeedModeSchema.default("gap").optional(),
+  gapMm: z.number().min(0).max(20).optional(),
+  density: z.number().int().min(1).max(15).optional(),
+  speed: z.number().int().min(1).max(8).optional(),
+  tear: z.boolean().optional(),
+  tsplMode: TsplModeSchema.optional(),
   label: LabelPayloadSchema,
 });
 export type CreatePrintJobRequest = z.infer<typeof CreatePrintJobRequestSchema>;

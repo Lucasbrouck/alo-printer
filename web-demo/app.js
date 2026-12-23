@@ -18,12 +18,18 @@ const els = {
   copies: document.getElementById("copies"),
   scaleMode: document.getElementById("scaleMode"),
   printFormat: document.getElementById("printFormat"),
+  tsplDensity: document.getElementById("tsplDensity"),
+  tsplSpeed: document.getElementById("tsplSpeed"),
+  tsplGapMm: document.getElementById("tsplGapMm"),
+  tsplTear: document.getElementById("tsplTear"),
+  tsplMode: document.getElementById("tsplMode"),
   labelTitle: document.getElementById("labelTitle"),
   labelSubtitle: document.getElementById("labelSubtitle"),
   labelSku: document.getElementById("labelSku"),
   labelBatch: document.getElementById("labelBatch"),
   labelExpiry: document.getElementById("labelExpiry"),
   calibrationBtn: document.getElementById("calibrationBtn"),
+  calibrateGapBtn: document.getElementById("calibrateGapBtn"),
   previewPdfBtn: document.getElementById("previewPdfBtn"),
   releaseVersionPill: document.getElementById("releaseVersionPill"),
   detectedOsText: document.getElementById("detectedOsText"),
@@ -65,6 +71,16 @@ async function apiFetch(path, options = {}) {
   }
   const res = await fetch(path, { ...options, headers });
   return res;
+}
+
+function readTsplOptions() {
+  return {
+    gapMm: els.tsplGapMm ? Number(els.tsplGapMm.value) : 3,
+    density: els.tsplDensity ? Number(els.tsplDensity.value) : 6,
+    speed: els.tsplSpeed ? Number(els.tsplSpeed.value) : 4,
+    tear: els.tsplTear ? els.tsplTear.value === "on" : true,
+    tsplMode: els.tsplMode ? els.tsplMode.value : "bitmap",
+  };
 }
 
 function readLabelPayload() {
@@ -505,6 +521,7 @@ async function init() {
         copies: Number(els.copies.value || 1),
         scaleMode: els.scaleMode.value,
         ...formatFields,
+        ...readTsplOptions(),
         label: readLabelPayload(),
       }),
     });
@@ -545,6 +562,7 @@ async function init() {
         copies: 1,
         scaleMode: "noscale",
         ...formatFields,
+        ...readTsplOptions(),
         label: {
           title: `TESTE ALINHAMENTO ${w}x${h}mm`,
           subtitle: "Confira se as bordas cabem na etiqueta",
@@ -563,6 +581,28 @@ async function init() {
       showToast(body.error || "Falha ao enviar etiqueta de teste.", "error");
     }
   });
+
+  if (els.calibrateGapBtn) {
+    els.calibrateGapBtn.addEventListener("click", async () => {
+      if (!els.printAgent.value) {
+        showToast("Selecione um agente conectado para calibrar o gap.", "error");
+        return;
+      }
+      const [w, h] = els.sizePreset.value.split("x").map(Number);
+      const { gapMm } = readTsplOptions();
+      const res = await apiFetch(`/api/agents/${els.printAgent.value}/calibrate-gap`, {
+        method: "POST",
+        body: JSON.stringify({ widthMm: w, heightMm: h, gapMm }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (res.ok) {
+        showToast(`Comando GAPDETECT enviado (#${body.job.jobId.slice(0, 8)}).`, "success");
+        await refreshDashboard();
+      } else {
+        showToast(body.error || "Falha ao enviar calibração de gap.", "error");
+      }
+    });
+  }
 
   els.previewPdfBtn.addEventListener("click", async () => {
     const res = await apiFetch("/api/print-jobs/preview-pdf", {

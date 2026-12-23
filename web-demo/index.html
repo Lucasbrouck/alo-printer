@@ -168,9 +168,62 @@
             </div>
           </div>
 
+          <details open style="margin-top:4px">
+            <summary style="cursor:pointer;font-size:0.84rem;font-weight:600;margin-bottom:8px">
+              Ajustes TSPL (Calor, Velocidade, Gap e Recuo)
+            </summary>
+            <div class="row">
+              <div class="field">
+                <label for="tsplDensity">Densidade (calor)</label>
+                <select id="tsplDensity">
+                  <option value="3">3 (bem frio)</option>
+                  <option value="4">4 (frio)</option>
+                  <option value="5">5 (suave)</option>
+                  <option value="6" selected>6 (recomendado)</option>
+                  <option value="7">7 (médio)</option>
+                  <option value="8">8 (escuro)</option>
+                  <option value="10">10 (muito quente)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="tsplSpeed">Velocidade</label>
+                <select id="tsplSpeed">
+                  <option value="5">5 (rápida — menos calor)</option>
+                  <option value="4" selected>4 (recomendado)</option>
+                  <option value="3">3 (média)</option>
+                  <option value="2">2 (lenta)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="tsplGapMm">Gap</label>
+                <select id="tsplGapMm">
+                  <option value="3" selected>3 mm (padrão BR)</option>
+                  <option value="2">2 mm</option>
+                  <option value="2.5">2.5 mm</option>
+                  <option value="0">0 mm (contínuo)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="tsplTear">Recuo / Tear</label>
+                <select id="tsplTear">
+                  <option value="on" selected>ON (puxa pra trás)</option>
+                  <option value="off">OFF (sem recuo)</option>
+                </select>
+              </div>
+              <div class="field grow">
+                <label for="tsplMode">Modo TSPL</label>
+                <select id="tsplMode">
+                  <option value="bitmap" selected>Bitmap (acentos)</option>
+                  <option value="text">Texto nativo TSPL (ultraleve)</option>
+                </select>
+              </div>
+            </div>
+          </details>
+
           <div class="actions">
             <button type="submit" class="btn primary">Imprimir Direto</button>
             <button type="button" id="calibrationBtn" class="btn ghost">Etiqueta de Teste (Alinhamento)</button>
+            <button type="button" id="calibrateGapBtn" class="btn ghost">Calibrar Gap (TSPL)</button>
             <button type="button" id="previewPdfBtn" class="btn ghost">Baixar PDF (Fallback)</button>
           </div>
         </form>

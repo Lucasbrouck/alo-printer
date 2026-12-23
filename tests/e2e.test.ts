@@ -936,14 +936,53 @@ describe("Alô Printer — E2E Functional & Security Suite", () => {
           })
         ).arrayBuffer()
       );
-      const tsplHead = tsplBlob.subarray(0, 120).toString("ascii");
-      assert.ok(tsplHead.includes("SIZE 60 mm, 40 mm"));
-      assert.ok(tsplHead.includes("GAP 2 mm, 0 mm"));
-      assert.ok(tsplHead.includes("SPEED 2"));
-      assert.ok(tsplHead.includes("DENSITY 10"));
+      const tsplHead = tsplBlob.subarray(0, 200).toString("ascii");
+      assert.ok(tsplHead.includes("SIZE 60 mm,40 mm"));
+      assert.ok(tsplHead.includes("GAP 3 mm,0 mm"));
+      assert.ok(tsplHead.includes("SPEED 4"));
+      assert.ok(tsplHead.includes("DENSITY 6"));
+      assert.ok(tsplHead.includes("REFERENCE 0,0"));
+      assert.ok(tsplHead.includes("OFFSET 0 mm"));
       assert.ok(tsplHead.includes("SET TEAR ON"));
-      assert.ok(tsplHead.includes("BITMAP 0,0,60,320,0,"));
+      assert.ok(tsplHead.includes("BITMAP 0,8,60,304,0,"));
       assert.ok(tsplBlob.subarray(tsplBlob.length - 20).toString("ascii").includes("PRINT 2,1"));
+
+      // Lightweight native TSPL text mode (no heavy bitmap heat drag, tear OFF)
+      const tsplTextRes = await fetch(`${baseUrl}/api/print-jobs`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Demo-Tenant-Token": MATRIZ_TOKEN,
+        },
+        body: JSON.stringify({
+          agentId: poll.credentials.agentId,
+          copies: 1,
+          format: "tspl",
+          tsplMode: "text",
+          tear: false,
+          gapMm: 2,
+          density: 4,
+          speed: 5,
+          label: { title: "Molho Verde Ação", widthMm: 60, heightMm: 40 },
+        }),
+      });
+      assert.equal(tsplTextRes.status, 201);
+      await waitFor(() => (jobsReceived.length >= 2 ? true : null));
+      const tsplTextBlob = Buffer.from(
+        await (
+          await fetch(jobsReceived[1]!.downloadUrl, {
+            headers: { Authorization: `Bearer ${poll.credentials.accessToken}` },
+          })
+        ).arrayBuffer()
+      );
+      assert.ok(tsplTextBlob.length < 1024);
+      const tsplTextStr = tsplTextBlob.toString("ascii");
+      assert.ok(tsplTextStr.includes("GAP 2 mm,0 mm"));
+      assert.ok(tsplTextStr.includes("SPEED 5"));
+      assert.ok(tsplTextStr.includes("DENSITY 4"));
+      assert.ok(tsplTextStr.includes("SET TEAR OFF"));
+      assert.ok(tsplTextStr.includes("TEXT "));
+      assert.ok(tsplTextStr.includes("PRINT 1,1"));
 
       // ESC/POS continuous mode (with partial cut GS V 66 00)
       const contRes = await fetch(`${baseUrl}/api/print-jobs`, {
@@ -961,10 +1000,10 @@ describe("Alô Printer — E2E Functional & Security Suite", () => {
         }),
       });
       assert.equal(contRes.status, 201);
-      await waitFor(() => (jobsReceived.length >= 2 ? true : null));
+      await waitFor(() => (jobsReceived.length >= 3 ? true : null));
       const contBlob = Buffer.from(
         await (
-          await fetch(jobsReceived[1]!.downloadUrl, {
+          await fetch(jobsReceived[2]!.downloadUrl, {
             headers: { Authorization: `Bearer ${poll.credentials.accessToken}` },
           })
         ).arrayBuffer()

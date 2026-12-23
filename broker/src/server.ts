@@ -20,7 +20,11 @@ import {
 } from "./crypto.js";
 import { InMemoryEventBus, type EventBus } from "./eventBus.js";
 import { generateLabelPdf } from "./labelGenerator.js";
-import { generateLabelEscPos, generateLabelTspl } from "./rawLabelGenerator.js";
+import {
+  generateLabelEscPos,
+  generateLabelTspl,
+  generateTsplCalibrateGap,
+} from "./rawLabelGenerator.js";
 import { LocalEncryptedObjectStore, type ObjectStore } from "./objectStore.js";
 import { SlidingWindowRateLimiter } from "./rateLimit.js";
 import { ReleaseService, ReleaseUnavailableError } from "./releases.js";
@@ -420,6 +424,114 @@ export function createBrokerServer(
     res.json({ ok: true, online: wsGateway.isAgentOnline(agentId) });
   });
 
+  app.post("/api/agents/:agentId/calibrate-gap", requireTenant, async (req: AuthedRequest, res) => {
+    const agentId = String(req.params.agentId);
+    const tenant = req.tenant!;
+    const agent = store.getAgent(agentId);
+
+    if (!agent) {
+      res.status(404).json({ error: "Agent not found" });
+      return;
+    }
+    if (agent.tenantId !== tenant.tenantId) {
+      store.audit({
+        tenantId: tenant.tenantId,
+        actor: tenant.adminEmail,
+        action: "SECURITY_CROSS_TENANT_DENIED",
+        agentId,
+      });
+      res.status(403).json({ error: "Forbidden: agent belongs to another tenant" });
+      return;
+    }
+    if (agent.revokedAt) {
+      res.status(409).json({ error: "Agent has been revoked" });
+      return;
+    }
+
+    const rawW = Number(req.body?.widthMm);
+    const rawH = Number(req.body?.heightMm);
+    const rawG = Number(req.body?.gapMm);
+    const widthMm = Number.isFinite(rawW) ? Math.max(20, Math.min(210, rawW)) : 60;
+    const heightMm = Number.isFinite(rawH) ? Math.max(15, Math.min(297, rawH)) : 40;
+    const gapMm = Number.isFinite(rawG) ? Math.max(0, Math.min(20, rawG)) : 3;
+
+    const jobId = crypto.randomUUID();
+    const effectivePrinterName =
+      agent.defaultLabelPrinter ?? agent.printers[0]?.name ?? "Impressora Dedicada (ESP32)";
+    const payloadBuffer = generateTsplCalibrateGap(widthMm, heightMm, gapMm);
+
+    const { sha256 } = await objectStore.put({
+      jobId,
+      tenantId: tenant.tenantId,
+      agentId,
+      data: payloadBuffer,
+      ttlMs: config.blobTtlMs,
+    });
+
+    const now = Date.now();
+    const jobExpiresAt = now + config.jobTtlMs;
+    const online = wsGateway.isAgentOnline(agentId);
+
+    const job = store.createJob({
+      jobId,
+      tenantId: tenant.tenantId,
+      agentId,
+      printerName: effectivePrinterName,
+      copies: 1,
+      scaleMode: "noscale",
+      format: "tspl",
+      sha256,
+      status: online ? "dispatched" : "queued",
+      title: "Calibração Sensor GAP",
+      widthMm,
+      heightMm,
+      createdBy: tenant.adminEmail,
+      createdAt: now,
+      updatedAt: now,
+      expiresAt: jobExpiresAt,
+    });
+
+    store.audit({
+      tenantId: tenant.tenantId,
+      actor: tenant.adminEmail,
+      action: online ? "JOB_DISPATCHED" : "JOB_QUEUED_OFFLINE",
+      agentId,
+      jobId,
+      meta: {
+        printerName: effectivePrinterName,
+        copies: 1,
+        format: "tspl",
+        size: `${widthMm}x${heightMm}mm`,
+        gapMm,
+      },
+    });
+
+    if (online) {
+      const expSec = Math.floor(Date.now() / 1000) + config.signedUrlTtlSec;
+      const sig = signBlobUrlParams(jobId, expSec, config.blobSigningSecret);
+      const baseUrl = getBaseUrl(req, config);
+      const downloadUrl = `${baseUrl}/api/blobs/${jobId}?exp=${expSec}&sig=${sig}`;
+
+      const msg: BrokerPrintJobMessage = {
+        type: "print.job",
+        jobId,
+        printerName: effectivePrinterName,
+        downloadUrl,
+        sha256,
+        copies: 1,
+        scaleMode: "noscale",
+        format: "tspl",
+        expiresAt: jobExpiresAt,
+      };
+      await wsGateway.publishJob(agentId, msg);
+    }
+
+    res.status(201).json({
+      job,
+      agentOnline: online,
+    });
+  });
+
   app.post("/api/print-jobs", requireTenant, async (req: AuthedRequest, res) => {
     const parsed = CreatePrintJobRequestSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -427,7 +539,20 @@ export function createBrokerServer(
       return;
     }
 
-    const { agentId, printerName, copies, scaleMode, format, escposMode, label } = parsed.data;
+    const {
+      agentId,
+      printerName,
+      copies,
+      scaleMode,
+      format,
+      escposMode,
+      gapMm,
+      density,
+      speed,
+      tear,
+      tsplMode,
+      label,
+    } = parsed.data;
     const tenant = req.tenant!;
     const agent = store.getAgent(agentId);
 
@@ -501,6 +626,11 @@ export function createBrokerServer(
               tenantName: tenant.name,
               jobRef: jobId,
               copies,
+              gapMm,
+              density,
+              speed,
+              tear,
+              tsplMode,
             })
           : await generateLabelPdf(label, {
               tenantName: tenant.name,

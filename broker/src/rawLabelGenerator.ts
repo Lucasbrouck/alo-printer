@@ -1,4 +1,4 @@
-import type { EscposFeedMode, LabelPayload } from "@alo-printer/shared";
+import type { EscposFeedMode, LabelPayload, TsplMode } from "@alo-printer/shared";
 import { sha256Hex } from "./crypto.js";
 
 /**
@@ -189,6 +189,45 @@ class MonoBitmap {
     this.fillRect(x + w - thickness, y, thickness, h);
   }
 
+  drawDashedHLine(
+    x: number,
+    y: number,
+    w: number,
+    thickness = 2,
+    dash = 10,
+    gap = 6
+  ): void {
+    const step = dash + gap;
+    for (let dx = 0; dx < w; dx += step) {
+      const segW = Math.min(dash, w - dx);
+      if (segW > 0) {
+        this.fillRect(x + dx, y, segW, thickness);
+      }
+    }
+  }
+
+  drawCornerMarks(
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    len = 18,
+    thickness = 2
+  ): void {
+    // Top-left
+    this.fillRect(x, y, len, thickness);
+    this.fillRect(x, y, thickness, len);
+    // Top-right
+    this.fillRect(x + w - len, y, len, thickness);
+    this.fillRect(x + w - thickness, y, thickness, len);
+    // Bottom-left
+    this.fillRect(x, y + h - thickness, len, thickness);
+    this.fillRect(x, y + h - len, thickness, len);
+    // Bottom-right
+    this.fillRect(x + w - len, y + h - thickness, len, thickness);
+    this.fillRect(x + w - thickness, y + h - len, thickness, len);
+  }
+
   drawChar(ch: string, x: number, y: number, scale: number, bold = false): void {
     const glyph = getGlyph(ch);
     for (let row = 0; row < 7; row++) {
@@ -295,22 +334,26 @@ class MonoBitmap {
 
 function renderLabelBitmap(
   label: LabelPayload,
-  options: { tenantName: string; jobRef: string }
+  options: { tenantName: string; jobRef: string; verticalInsetPx?: number }
 ): MonoBitmap {
   const widthPx = Math.max(160, Math.round(label.widthMm * DOTS_PER_MM));
-  const heightPx = Math.max(120, Math.round(label.heightMm * DOTS_PER_MM));
+  const heightPx = Math.max(
+    104,
+    Math.round(label.heightMm * DOTS_PER_MM) - (options.verticalInsetPx ?? 0)
+  );
   const bmp = new MonoBitmap(widthPx, heightPx);
 
   const pad = Math.max(10, Math.round(Math.min(widthPx, heightPx) * 0.045));
   const innerW = bmp.widthPx - pad * 2;
   const compact = heightPx < 280;
 
-  // Outer crisp border for thermal gap alignment verification
-  bmp.strokeRect(
+  // Lightweight corner L-marks instead of full-width solid bars to prevent thermal head sticking
+  bmp.drawCornerMarks(
     Math.floor(pad * 0.4),
     Math.floor(pad * 0.4),
     bmp.widthPx - Math.floor(pad * 0.8),
     bmp.heightPx - Math.floor(pad * 0.8),
+    18,
     2
   );
 
@@ -333,7 +376,7 @@ function renderLabelBitmap(
     }
   );
   y += 7 * headerScale + 6;
-  bmp.fillRect(pad, y, innerW, 2);
+  bmp.drawDashedHLine(pad, y, innerW, 2, 10, 6);
   y += 8;
 
   // Main title (wrapped up to 2 lines)
@@ -445,9 +488,20 @@ export function generateLabelEscPos(
   return Buffer.concat(parts);
 }
 
+function toTsplAscii(input: string, maxLen = 40): string {
+  return input
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/"/g, "'")
+    .replace(/[^\x20-\x7e]/g, " ")
+    .trim()
+    .slice(0, maxLen);
+}
+
 /**
- * Generates a TSPL command stream with 1-bit inverted raster BITMAP
- * (ideal for 4Barcode, Elgin L42 Pro, Xprinter, Argox/TSC compatible label printers).
+ * Generates a TSPL command stream with either 1-bit inverted raster BITMAP
+ * or ultra-lightweight native TSPL TEXT commands.
+ * Defaults are tuned to prevent thermal head sticking and gap drift on budget printers.
  */
 export function generateLabelTspl(
   label: LabelPayload,
@@ -455,26 +509,93 @@ export function generateLabelTspl(
     tenantName: string;
     jobRef: string;
     copies: number;
+    gapMm?: number;
+    density?: number;
+    speed?: number;
+    tear?: boolean;
+    tsplMode?: TsplMode;
   }
 ): Buffer {
-  const bmp = renderLabelBitmap(label, options);
   const copies = Math.max(1, Math.min(50, Math.floor(options.copies || 1)));
+  const gapMm = Math.max(0, Math.min(20, options.gapMm ?? 3));
+  const density = Math.max(1, Math.min(15, Math.round(options.density ?? 6)));
+  const speed = Math.max(1, Math.min(8, Math.round(options.speed ?? 4)));
+  const tear = options.tear ?? true;
+  const tsplMode: TsplMode = options.tsplMode ?? "bitmap";
+  const gapVal = Number.isInteger(gapMm) ? String(gapMm) : gapMm.toFixed(1);
+
+  const headerLines = [
+    `SIZE ${Math.round(label.widthMm)} mm,${Math.round(label.heightMm)} mm`,
+    `GAP ${gapVal} mm,0 mm`,
+    `SPEED ${speed}`,
+    `DENSITY ${density}`,
+    `DIRECTION 1`,
+    `REFERENCE 0,0`,
+    `OFFSET 0 mm`,
+    `SET TEAR ${tear ? "ON" : "OFF"}`,
+    `CLS`,
+  ];
+
+  if (tsplMode === "text") {
+    const codeText = toTsplAscii(label.sku || options.jobRef.slice(0, 8).toUpperCase(), 24);
+    const cmds = [...headerLines];
+    cmds.push(`TEXT 16,16,"2",0,1,1,"${toTsplAscii(options.tenantName.toUpperCase(), 24)}"`);
+    let y = 52;
+    cmds.push(`TEXT 16,${y},"3",0,1,1,"${toTsplAscii(label.title, 26)}"`);
+    y += 40;
+    if (label.subtitle) {
+      cmds.push(`TEXT 16,${y},"2",0,1,1,"${toTsplAscii(label.subtitle, 30)}"`);
+      y += 30;
+    }
+    const details: string[] = [];
+    if (label.batch) details.push(`LOTE:${toTsplAscii(label.batch, 16)}`);
+    if (label.expiry) details.push(`VAL:${toTsplAscii(label.expiry, 16)}`);
+    if (details.length > 0) {
+      cmds.push(`TEXT 16,${y},"2",0,1,1,"${details.join(" | ")}"`);
+      y += 34;
+    }
+    const labelHeightDots = Math.round(label.heightMm * DOTS_PER_MM);
+    const footerY = Math.max(y + 64, labelHeightDots - 36);
+    const barcodeY = Math.max(y + 4, footerY - 64);
+    const barcodeH = Math.max(24, Math.min(52, footerY - barcodeY - 12));
+    if (barcodeH >= 24 && barcodeY + barcodeH < labelHeightDots - 20) {
+      cmds.push(`BARCODE 24,${barcodeY},"128",${barcodeH},0,0,2,2,"${codeText}"`);
+    }
+    cmds.push(`TEXT 16,${footerY},"1",0,1,1,"${codeText} #${options.jobRef.slice(0, 8)}"`);
+    cmds.push(`PRINT ${copies},1`, "");
+    return Buffer.from(cmds.join("\r\n"), "ascii");
+  }
+
+  const bmp = renderLabelBitmap(label, {
+    tenantName: options.tenantName,
+    jobRef: options.jobRef,
+    verticalInsetPx: 16,
+  });
   const inverted = bmp.toInvertedBuffer();
 
   const header = Buffer.from(
-    [
-      `SIZE ${Math.round(label.widthMm)} mm, ${Math.round(label.heightMm)} mm`,
-      `GAP 2 mm, 0 mm`,
-      `SPEED 2`,
-      `DENSITY 10`,
-      `DIRECTION 1`,
-      `SET TEAR ON`,
-      `CLS`,
-      `BITMAP 0,0,${bmp.widthBytes},${bmp.heightPx},0,`,
-    ].join("\r\n"),
+    [...headerLines, `BITMAP 0,8,${bmp.widthBytes},${bmp.heightPx},0,`].join("\r\n"),
     "ascii"
   );
   const footer = Buffer.from(`\r\nPRINT ${copies},1\r\n`, "ascii");
 
   return Buffer.concat([header, inverted, footer]);
+}
+
+/**
+ * Generates a TSPL GAPDETECT command to calibrate the printer's optical gap sensor.
+ */
+export function generateTsplCalibrateGap(
+  widthMm = 60,
+  heightMm = 40,
+  gapMm = 3
+): Buffer {
+  const w = Math.max(20, Math.min(210, Math.round(widthMm)));
+  const h = Math.max(15, Math.min(297, Math.round(heightMm)));
+  const g = Math.max(0, Math.min(20, gapMm));
+  const gapVal = Number.isInteger(g) ? String(g) : g.toFixed(1);
+  return Buffer.from(
+    [`SIZE ${w} mm,${h} mm`, `GAP ${gapVal} mm,0 mm`, `GAPDETECT`, ``].join("\r\n"),
+    "ascii"
+  );
 }
