@@ -53,9 +53,10 @@ static String getHostname() {
   return String(buf);
 }
 
-static String currentPrinterDisplayName() {
+static String currentPrinterDriverLabel() {
   String realName = usbPrinterGetName();
-  return realName.length() > 0 ? realName : String(ALO_PRINTER_PLACEHOLDER);
+  if (realName.length() > 0) return realName;
+  return (cfgPtr && cfgPtr->preferredFormat == "tspl") ? "TSPL USB Host" : "ESC/POS USB Host";
 }
 
 static ParsedUrl parseBaseUrl(const String& rawUrl) {
@@ -154,18 +155,17 @@ static void sendAgentHello() {
 
   JsonArray printers = doc["printers"].to<JsonArray>();
   JsonObject p = printers.add<JsonObject>();
-  String name = currentPrinterDisplayName();
-  p["name"] = name;
-  p["driver"] = cfgPtr->preferredFormat == "tspl" ? "TSPL USB Host" : "ESC/POS USB Host";
+  p["name"] = ALO_DEDICATED_PRINTER_NAME;
+  p["driver"] = currentPrinterDriverLabel();
   p["isDefault"] = true;
   p["status"] = usbPrinterIsConnected() ? "online" : "waiting_usb";
 
-  doc["defaultLabelPrinter"] = name;
+  doc["defaultLabelPrinter"] = ALO_DEDICATED_PRINTER_NAME;
 
   String out;
   serializeJson(doc, out);
   wsClient.sendTXT(out);
-  Serial.printf("[WS] agent.hello enviado (%s)\n", name.c_str());
+  Serial.printf("[WS] agent.hello enviado (%s)\n", ALO_DEDICATED_PRINTER_NAME);
 }
 
 static void sendPrintersUpdate() {
@@ -175,17 +175,17 @@ static void sendPrintersUpdate() {
   doc["type"] = "agent.printers";
   JsonArray printers = doc["printers"].to<JsonArray>();
   JsonObject p = printers.add<JsonObject>();
-  String name = currentPrinterDisplayName();
-  p["name"] = name;
-  p["driver"] = cfgPtr->preferredFormat == "tspl" ? "TSPL USB Host" : "ESC/POS USB Host";
+  p["name"] = ALO_DEDICATED_PRINTER_NAME;
+  p["driver"] = currentPrinterDriverLabel();
   p["isDefault"] = true;
   p["status"] = usbPrinterIsConnected() ? "online" : "waiting_usb";
-  doc["defaultLabelPrinter"] = name;
+  doc["defaultLabelPrinter"] = ALO_DEDICATED_PRINTER_NAME;
 
   String out;
   serializeJson(doc, out);
   wsClient.sendTXT(out);
-  Serial.printf("[WS] agent.printers atualizado: %s\n", name.c_str());
+  Serial.printf("[WS] agent.printers atualizado: %s (%s)\n",
+                ALO_DEDICATED_PRINTER_NAME, currentPrinterDriverLabel().c_str());
 }
 
 static void sendJobStatus(const String& jobId, const char* status, const String& error = "") {
@@ -295,8 +295,11 @@ static void wsEvent(WStype_t type, uint8_t* payload, size_t length) {
   }
 }
 
-static bool initPairing() {
-  if (!cfgPtr) return false;
+bool brokerInitPairingRequest(
+    const AgentConfig& cfg,
+    String& outDeviceCode,
+    String& outUserCode,
+    String& outError) {
   JsonDocument reqDoc;
   reqDoc["hostname"] = getHostname();
   reqDoc["platform"] = ALO_PLATFORM_NAME;
@@ -306,66 +309,123 @@ static bool initPairing() {
 
   int status = 0;
   String resp;
-  String url = cfgPtr->brokerUrl + "/api/agents/pair/init";
-  if (!httpPostJson(url, reqBody, status, resp) || status != 201) {
+  String url = cfg.brokerUrl + "/api/agents/pair/init";
+  if (!httpPostJson(url, reqBody, status, resp)) {
+    outError = "Sem resposta do servidor";
+    Serial.printf("[PAIR] Falha init (rede): %s\n", url.c_str());
+    return false;
+  }
+  if (status != 201) {
+    outError = "Erro do servidor (HTTP " + String(status) + ")";
     Serial.printf("[PAIR] Falha init (HTTP %d): %s\n", status, resp.c_str());
     return false;
   }
 
   JsonDocument resDoc;
-  if (deserializeJson(resDoc, resp)) return false;
+  if (deserializeJson(resDoc, resp)) {
+    outError = "Resposta invalida do servidor";
+    return false;
+  }
 
-  activeDeviceCode = String(resDoc["deviceCode"] | "");
-  activeUserCode = String(resDoc["userCode"] | "");
+  outDeviceCode = String(resDoc["deviceCode"] | "");
+  outUserCode = String(resDoc["userCode"] | "");
+  if (!outDeviceCode.length() || !outUserCode.length()) {
+    outError = "Codigo de pareamento ausente";
+    return false;
+  }
+
+  Serial.printf("[PAIR] Codigo gerado: %s\n", outUserCode.c_str());
+  return true;
+}
+
+bool brokerPollPairingRequest(
+    AgentConfig& cfg,
+    const String& deviceCode,
+    String& outStatus) {
+  outStatus = "error";
+  if (!deviceCode.length()) {
+    outStatus = "expired";
+    return false;
+  }
+
+  JsonDocument reqDoc;
+  reqDoc["deviceCode"] = deviceCode;
+  String reqBody;
+  serializeJson(reqDoc, reqBody);
+
+  int status = 0;
+  String resp;
+  String url = cfg.brokerUrl + "/api/agents/pair/poll";
+  if (!httpPostJson(url, reqBody, status, resp)) {
+    return false;
+  }
+
+  if (status == 202) {
+    outStatus = "pending";
+    return true;
+  }
+  if (status == 410) {
+    outStatus = "expired";
+    return true;
+  }
+  if (status != 200) {
+    return false;
+  }
+
+  JsonDocument resDoc;
+  if (deserializeJson(resDoc, resp)) {
+    return false;
+  }
+  if (String(resDoc["status"] | "") != "approved") {
+    outStatus = "pending";
+    return true;
+  }
+
+  cfg.agentId = String(resDoc["agentId"] | "");
+  cfg.tenantId = String(resDoc["tenantId"] | "");
+  cfg.label = String(resDoc["label"] | "ESP32-S3");
+  cfg.accessToken = String(resDoc["accessToken"] | "");
+  cfg.refreshToken = String(resDoc["refreshToken"] | "");
+  cfg.accessTokenExpiresAt = resDoc["accessTokenExpiresAt"] | 0LL;
+  storageSaveCredentials(cfg);
+
+  outStatus = "approved";
+  Serial.printf("[PAIR] Pareado! station=%s agentId=%s\n",
+                cfg.label.c_str(), cfg.agentId.c_str());
+  return true;
+}
+
+static bool initPairing() {
+  if (!cfgPtr) return false;
+  String errMsg;
+  if (!brokerInitPairingRequest(*cfgPtr, activeDeviceCode, activeUserCode, errMsg)) {
+    return false;
+  }
   lastPairPollMs = millis();
-
-  Serial.printf("[PAIR] Codigo gerado: %s\n", activeUserCode.c_str());
   if (uiPtr) {
     uiPtr->view = UiView::PAIRING;
     uiPtr->pairingCode = activeUserCode;
     uiPtr->statusLine = "Aguardando aprovacao...";
     displayUiUpdate(*uiPtr, true);
   }
-  return activeDeviceCode.length() > 0;
+  return true;
 }
 
 static void pollPairing() {
   if (!cfgPtr || !activeDeviceCode.length()) return;
+  String status;
+  if (!brokerPollPairingRequest(*cfgPtr, activeDeviceCode, status)) return;
 
-  JsonDocument reqDoc;
-  reqDoc["deviceCode"] = activeDeviceCode;
-  String reqBody;
-  serializeJson(reqDoc, reqBody);
-
-  int status = 0;
-  String resp;
-  String url = cfgPtr->brokerUrl + "/api/agents/pair/poll";
-  if (!httpPostJson(url, reqBody, status, resp)) return;
-
-  if (status == 410) {
+  if (status == "expired") {
     Serial.println("[PAIR] Codigo expirado; gerando novo.");
     activeDeviceCode = "";
     activeUserCode = "";
     return;
   }
-  if (status != 200) return;
-
-  JsonDocument resDoc;
-  if (deserializeJson(resDoc, resp)) return;
-  if (String(resDoc["status"] | "") != "approved") return;
-
-  cfgPtr->agentId = String(resDoc["agentId"] | "");
-  cfgPtr->tenantId = String(resDoc["tenantId"] | "");
-  cfgPtr->label = String(resDoc["label"] | "ESP32-S3");
-  cfgPtr->accessToken = String(resDoc["accessToken"] | "");
-  cfgPtr->refreshToken = String(resDoc["refreshToken"] | "");
-  cfgPtr->accessTokenExpiresAt = resDoc["accessTokenExpiresAt"] | 0LL;
-  storageSaveCredentials(*cfgPtr);
+  if (status != "approved") return;
 
   activeDeviceCode = "";
   activeUserCode = "";
-  Serial.printf("[PAIR] Pareado! station=%s agentId=%s\n",
-                cfgPtr->label.c_str(), cfgPtr->agentId.c_str());
   if (uiPtr) {
     uiPtr->stationLabel = cfgPtr->label;
     uiPtr->view = UiView::CONNECTING;

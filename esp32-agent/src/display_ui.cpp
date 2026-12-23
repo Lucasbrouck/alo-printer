@@ -1,5 +1,7 @@
 #include "display_ui.h"
 #include "config.h"
+
+#if ALO_HAS_DISPLAY
 #include <TFT_eSPI.h>
 
 static TFT_eSPI tft = TFT_eSPI();
@@ -252,3 +254,32 @@ void displayUiUpdate(const UiState& state, bool force) {
     }
   }
 }
+
+#else
+
+void displayUiBegin() {
+  Serial.println("[UI] Modo headless (sem tela) ativo.");
+}
+
+void displayUiUpdate(const UiState& state, bool /*force*/) {
+  static UiView lastView = UiView::BOOT;
+  static String lastStatus;
+  static String lastCode;
+  if (state.view == lastView &&
+      state.statusLine == lastStatus &&
+      state.pairingCode == lastCode) {
+    return;
+  }
+  lastView = state.view;
+  lastStatus = state.statusLine;
+  lastCode = state.pairingCode;
+
+  if (state.view == UiView::PAIRING && state.pairingCode.length() > 0) {
+    Serial.printf("[UI] PAREAMENTO: codigo=%s (%s)\n",
+                  state.pairingCode.c_str(), state.statusLine.c_str());
+  } else if (state.statusLine.length() > 0) {
+    Serial.printf("[UI] %s\n", state.statusLine.c_str());
+  }
+}
+
+#endif

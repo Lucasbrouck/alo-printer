@@ -7,14 +7,29 @@
 #endif
 
 // Firmware identity reported to the Alô Printer Broker
-#define ALO_FW_VERSION "0.4.0-esp32"
+#define ALO_FW_VERSION "0.5.0-esp32"
 #define ALO_PLATFORM_NAME "esp32-s3"
 
-// LilyGO T-Display-S3 hardware pins
+// Fixed dedicated printer name so the user NEVER needs to pick a printer in the SaaS
+#define ALO_DEDICATED_PRINTER_NAME "Impressora Dedicada (ESP32)"
+
+#ifndef ALO_HAS_DISPLAY
+#define ALO_HAS_DISPLAY 1
+#endif
+
+// Hardware pins
+#if ALO_HAS_DISPLAY
+// LilyGO T-Display-S3
 #define PIN_LCD_POWER 15
 #define PIN_LCD_BL 38
 #define PIN_BTN_LEFT 0   // BOOT button: short press prints USB ESC/POS self-test label
 #define PIN_BTN_RIGHT 14 // IO14 button: hold 3s opens Wi-Fi setup portal (hold 8s factory reset)
+#else
+// Headless ESP32-S3 (e.g. DevKitC-1): single BOOT button on GPIO 0
+// Short press = USB self-test, hold 5s = Wi-Fi portal, hold 10s = factory reset
+#define PIN_BTN_LEFT 0
+#define PIN_BTN_RIGHT 0
+#endif
 
 // Default Cloud Broker URL (can be changed via Wi-Fi portal or secrets.h)
 #ifndef ALO_DEFAULT_BROKER_URL
