@@ -15,9 +15,23 @@ static bool btnLeftPrev = true;
 static uint32_t btnRightDownMs = 0;
 static bool btnRightActive = false;
 static uint32_t lastWifiRetryMs = 0;
+static volatile bool usbStateDirty = false;
 
-static void onUsbPrinterChanged(bool connected, const String& printerName) {
-  brokerClientNotifyPrinterChanged(connected, printerName);
+static void onUsbPrinterChanged(bool /*connected*/, const String& /*printerName*/) {
+  // Defer TFT/broker updates to Core 1 (loop) to avoid cross-core display races
+  usbStateDirty = true;
+}
+
+static void syncUsbStateToUiAndBroker() {
+  bool connected = usbPrinterIsConnected();
+  String name = usbPrinterGetName();
+  bool changed = usbStateDirty || (connected != uiState.usbConnected) || (name != uiState.usbPrinterName);
+  usbStateDirty = false;
+  if (!changed) return;
+  uiState.usbConnected = connected;
+  uiState.usbPrinterName = name;
+  displayUiUpdate(uiState);
+  brokerClientNotifyPrinterChanged(connected, name);
 }
 
 static bool connectWifi() {
@@ -181,10 +195,12 @@ void setup() {
   }
 
   brokerClientBegin(agentCfg, uiState);
+  syncUsbStateToUiAndBroker();
 }
 
 void loop() {
   handleButtons();
+  syncUsbStateToUiAndBroker();
 
   if (wifiPortalIsActive()) {
     wifiPortalLoop();

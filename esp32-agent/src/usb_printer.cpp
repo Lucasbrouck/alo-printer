@@ -11,6 +11,8 @@
 static SemaphoreHandle_t stateMutex = nullptr;
 static SemaphoreHandle_t writeMutex = nullptr;
 static SemaphoreHandle_t xferDoneSem = nullptr;
+static SemaphoreHandle_t daemonReadySem = nullptr;
+static SemaphoreHandle_t clientReadySem = nullptr;
 
 static usb_host_client_handle_t clientHdl = nullptr;
 static usb_device_handle_t activeDevHdl = nullptr;
@@ -253,7 +255,36 @@ static void clientEventCb(const usb_host_client_event_msg_t* eventMsg, void* /*a
   }
 }
 
+// Force a clean USB SE0 bus reset (D- = GPIO 19, D+ = GPIO 20 LOW for 40ms)
+// before usb_host_install() so an already-powered printer resets cleanly and enumerates on cold boot.
+static void pulseUsbBusReset() {
+  pinMode(19, OUTPUT);
+  pinMode(20, OUTPUT);
+  digitalWrite(19, LOW);
+  digitalWrite(20, LOW);
+  vTaskDelay(pdMS_TO_TICKS(40));
+  pinMode(19, INPUT);
+  pinMode(20, INPUT);
+  vTaskDelay(pdMS_TO_TICKS(20));
+}
+
+static void scanExistingDevices() {
+  if (devConnected || !clientHdl) return;
+  uint8_t addrList[8] = {0};
+  int numDevs = 0;
+  if (usb_host_device_addr_list_fill(8, addrList, &numDevs) == ESP_OK && numDevs > 0) {
+    for (int i = 0; i < numDevs && !devConnected; i++) {
+      if (addrList[i] != 0) {
+        Serial.printf("[USB] Dispositivo ja conectado detectado no boot (addr=%u)\n", addrList[i]);
+        openDeviceByAddress(addrList[i]);
+      }
+    }
+  }
+}
+
 static void usbHostDaemonTask(void* /*arg*/) {
+  pulseUsbBusReset();
+
   usb_host_config_t hostCfg = {
     .skip_phy_setup = false,
     .intr_flags = ESP_INTR_FLAG_LEVEL1,
@@ -261,10 +292,19 @@ static void usbHostDaemonTask(void* /*arg*/) {
   esp_err_t err = usb_host_install(&hostCfg);
   if (err != ESP_OK) {
     Serial.printf("[USB] ERRO usb_host_install: %d\n", err);
+    if (daemonReadySem) xSemaphoreGive(daemonReadySem);
     vTaskDelete(nullptr);
     return;
   }
   Serial.println("[USB] Host daemon iniciado.");
+
+  if (daemonReadySem) {
+    xSemaphoreGive(daemonReadySem);
+  }
+  // Wait for usbClientTask to register before pumping initial NEW_DEV events
+  if (clientReadySem) {
+    xSemaphoreTake(clientReadySem, pdMS_TO_TICKS(1000));
+  }
 
   while (true) {
     uint32_t eventFlags = 0;
@@ -276,8 +316,10 @@ static void usbHostDaemonTask(void* /*arg*/) {
 }
 
 static void usbClientTask(void* /*arg*/) {
-  // Wait briefly for daemon install
-  vTaskDelay(pdMS_TO_TICKS(150));
+  // Wait until usb_host_install() completes in usbHostDaemonTask
+  if (daemonReadySem) {
+    xSemaphoreTake(daemonReadySem, pdMS_TO_TICKS(3000));
+  }
 
   usb_host_client_config_t clientCfg = {
     .is_synchronous = false,
@@ -291,11 +333,20 @@ static void usbClientTask(void* /*arg*/) {
   esp_err_t err = usb_host_client_register(&clientCfg, &clientHdl);
   if (err != ESP_OK) {
     Serial.printf("[USB] ERRO usb_host_client_register: %d\n", err);
+    if (clientReadySem) xSemaphoreGive(clientReadySem);
     vTaskDelete(nullptr);
     return;
   }
   Serial.println("[USB] Cliente USB Host registrado.");
 
+  if (clientReadySem) {
+    xSemaphoreGive(clientReadySem);
+  }
+
+  // Catch any printer already enumerated before/during client registration
+  scanExistingDevices();
+
+  uint32_t lastScanMs = millis();
   while (true) {
     usb_host_client_handle_events(clientHdl, pdMS_TO_TICKS(50));
 
@@ -308,6 +359,10 @@ static void usbClientTask(void* /*arg*/) {
       pendingDevAddr = 0;
       openDeviceByAddress(addr);
     }
+    if (!devConnected && (millis() - lastScanMs >= 1500)) {
+      lastScanMs = millis();
+      scanExistingDevices();
+    }
   }
 }
 
@@ -316,6 +371,8 @@ void usbPrinterBegin(UsbPrinterStateCallback cb) {
   stateMutex = xSemaphoreCreateMutex();
   writeMutex = xSemaphoreCreateMutex();
   xferDoneSem = xSemaphoreCreateBinary();
+  daemonReadySem = xSemaphoreCreateBinary();
+  clientReadySem = xSemaphoreCreateBinary();
 
   xTaskCreatePinnedToCore(usbHostDaemonTask, "usb_daemon", 4096, nullptr, 4, nullptr, 0);
   xTaskCreatePinnedToCore(usbClientTask, "usb_client", 4096, nullptr, 3, nullptr, 0);

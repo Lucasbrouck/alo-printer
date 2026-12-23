@@ -750,6 +750,11 @@ void brokerClientBegin(AgentConfig& cfg, UiState& ui) {
   cfgPtr = &cfg;
   uiPtr = &ui;
   parsedBroker = parseBaseUrl(cfg.brokerUrl);
+  ui.usbConnected = usbPrinterIsConnected();
+  ui.usbPrinterName = usbPrinterGetName();
+  if (ui.usbConnected) {
+    printerUpdatePending = true;
+  }
   syncClockIfNeeded();
 }
 
