@@ -1,0 +1,642 @@
+import crypto from "node:crypto";
+import http from "node:http";
+import express, { type NextFunction, type Request, type Response } from "express";
+import {
+  CreatePrintJobRequestSchema,
+  LabelPayloadSchema,
+  PairApproveRequestSchema,
+  PairInitRequestSchema,
+  PairPollRequestSchema,
+  PlatformKeySchema,
+  TokenRefreshRequestSchema,
+  type BrokerPrintJobMessage,
+} from "@alo-printer/shared";
+import { loadBrokerConfig, type BrokerConfig } from "./config.js";
+import {
+  signBlobUrlParams,
+  verifyBlobUrlParams,
+  verifyJwt,
+} from "./crypto.js";
+import { InMemoryEventBus, type EventBus } from "./eventBus.js";
+import { generateLabelPdf } from "./labelGenerator.js";
+import { LocalEncryptedObjectStore, type ObjectStore } from "./objectStore.js";
+import { SlidingWindowRateLimiter } from "./rateLimit.js";
+import { ReleaseService } from "./releases.js";
+import { BrokerStore, type TenantRecord } from "./store.js";
+import { WsGateway } from "./wsGateway.js";
+
+interface AuthedRequest extends Request {
+  tenant?: TenantRecord;
+}
+
+export interface BrokerInstance {
+  app: express.Express;
+  server: http.Server;
+  config: BrokerConfig;
+  store: BrokerStore;
+  objectStore: ObjectStore;
+  eventBus: EventBus;
+  wsGateway: WsGateway;
+  releaseService: ReleaseService;
+  listen(): Promise<{ port: number; baseUrl: string }>;
+  close(): Promise<void>;
+}
+
+function getBaseUrl(req: Request, config: BrokerConfig): string {
+  if (config.publicBaseUrl) {
+    return config.publicBaseUrl.replace(/\/$/, "");
+  }
+  const proto =
+    (req.headers["x-forwarded-proto"] as string | undefined)?.split(",")[0]?.trim() ||
+    req.protocol ||
+    "http";
+  const host = req.headers.host || `127.0.0.1:${config.port}`;
+  return `${proto}://${host}`;
+}
+
+export function createBrokerServer(
+  configOverrides: Partial<BrokerConfig> = {}
+): BrokerInstance {
+  const config = loadBrokerConfig(configOverrides);
+  const store = new BrokerStore(
+    config.jwtSecret,
+    config.accessTokenTtlSec,
+    config.pairCodeTtlMs
+  );
+  const objectStore = new LocalEncryptedObjectStore(config.blobEncryptionKey);
+  const eventBus = new InMemoryEventBus();
+  const printRateLimiter = new SlidingWindowRateLimiter(
+    config.rateLimitMaxJobs,
+    config.rateLimitWindowMs
+  );
+  const pairRateLimiter = new SlidingWindowRateLimiter(
+    config.pairRateLimitMaxPerMin,
+    60_000
+  );
+
+  const app = express();
+  app.disable("x-powered-by");
+  app.use(express.json({ limit: "64kb" }));
+
+  // Baseline security headers
+  app.use((_req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    next();
+  });
+
+  const server = http.createServer(app);
+  const wsGateway = new WsGateway(server, store, eventBus, config.jwtSecret);
+  const releaseService = new ReleaseService(config);
+
+  // Tenant auth middleware (demo header; replace with SaaS OIDC/JWT in production)
+  const requireTenant = (
+    req: AuthedRequest,
+    res: Response,
+    next: NextFunction
+  ): void => {
+    const token = req.header("x-demo-tenant-token");
+    if (!token) {
+      res.status(401).json({ error: "Missing X-Demo-Tenant-Token header" });
+      return;
+    }
+    const tenant = store.getTenantByToken(token);
+    if (!tenant) {
+      res.status(401).json({ error: "Invalid tenant credentials" });
+      return;
+    }
+    req.tenant = tenant;
+    next();
+  };
+
+  // --- Public / Health / Demo Metadata ---
+  app.get("/api/health", (_req, res) => {
+    res.json({ ok: true, ts: Date.now() });
+  });
+
+  app.get("/api/demo/tenants", (_req, res) => {
+    res.json({
+      tenants: store.listDemoTenants().map((t) => ({
+        tenantId: t.tenantId,
+        name: t.name,
+        demoToken: t.demoToken,
+      })),
+    });
+  });
+
+  // --- Public Installer Distribution & Signed Auto-Update Manifest ---
+  app.get("/api/releases/latest", async (req, res) => {
+    try {
+      const osHint =
+        (typeof req.query.os === "string" ? req.query.os : undefined) ??
+        req.header("sec-ch-ua-platform")?.replaceAll('"', "");
+      const archHint =
+        (typeof req.query.arch === "string" ? req.query.arch : undefined) ??
+        req.header("sec-ch-ua-arch")?.replaceAll('"', "");
+      const userAgent = req.header("user-agent") ?? "";
+
+      const payload = await releaseService.getLatestWithRecommendation({
+        os: osHint,
+        arch: archHint,
+        userAgent,
+      });
+      res.setHeader("Cache-Control", "no-cache");
+      res.json(payload);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to load latest release";
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  app.get("/api/releases/manifest.json", async (_req, res) => {
+    try {
+      const bundle = await releaseService.getSignedManifest();
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.setHeader("Cache-Control", "no-cache");
+      res.send(bundle.manifestJson);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to load manifest";
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  app.get("/api/releases/manifest.json.sig", async (_req, res) => {
+    try {
+      const bundle = await releaseService.getSignedManifest();
+      res.setHeader("Content-Type", "text/plain; charset=utf-8");
+      res.setHeader("Cache-Control", "no-cache");
+      res.send(bundle.signatureBase64);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to load signature";
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  app.get("/api/releases/download/:platformKey", async (req, res) => {
+    const parsed = PlatformKeySchema.safeParse(req.params.platformKey);
+    if (!parsed.success) {
+      res.status(400).json({ error: "Unsupported platform key" });
+      return;
+    }
+
+    try {
+      const target = await releaseService.getDownloadTarget(parsed.data);
+      if (!target) {
+        res.status(404).json({ error: "Installer not available for this platform" });
+        return;
+      }
+      if (target.type === "redirect") {
+        res.redirect(302, target.url);
+        return;
+      }
+      res.setHeader("Content-Type", "application/octet-stream");
+      res.setHeader("Content-Disposition", `attachment; filename="${target.filename}"`);
+      res.setHeader("X-Content-SHA256", target.sha256);
+      res.setHeader("Cache-Control", "no-cache");
+      res.send(target.data);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to download installer";
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  // --- OAuth Device Flow Pairing (RFC 8628 style) ---
+  app.post("/api/agents/pair/init", (req, res) => {
+    const ip = req.ip ?? req.socket.remoteAddress ?? "unknown";
+    const rl = pairRateLimiter.consume(`pair-init:${ip}`);
+    if (!rl.allowed) {
+      res.status(429).json({ error: "Too many pairing attempts" });
+      return;
+    }
+
+    const parsed = PairInitRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "Invalid pairing payload", details: parsed.error.flatten() });
+      return;
+    }
+
+    const session = store.createPairingSession(parsed.data);
+    res.status(201).json({
+      deviceCode: session.deviceCode,
+      userCode: session.userCode,
+      expiresInSec: Math.round((session.expiresAt - Date.now()) / 1000),
+      pollIntervalSec: 2,
+    });
+  });
+
+  app.post("/api/agents/pair/poll", (req, res) => {
+    const parsed = PairPollRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "Invalid deviceCode" });
+      return;
+    }
+
+    const result = store.pollPairing(parsed.data.deviceCode);
+    if (result.status === "pending") {
+      res.status(202).json({ status: "pending" });
+      return;
+    }
+    if (result.status === "expired") {
+      res.status(410).json({ status: "expired", error: "Pairing code expired or invalid" });
+      return;
+    }
+
+    res.json({
+      status: "approved",
+      ...result.credentials,
+    });
+  });
+
+  app.post("/api/agents/token/refresh", async (req, res) => {
+    const parsed = TokenRefreshRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "Invalid refreshToken" });
+      return;
+    }
+
+    const result = store.rotateRefreshToken(parsed.data.refreshToken);
+    if (!result.ok) {
+      if (result.reason === "refresh_reuse" && result.agentId) {
+        await wsGateway.publishRevoke(result.agentId, "security:refresh_token_reuse");
+        res.status(401).json({
+          error: "Refresh token reuse detected. Device has been revoked.",
+          code: "REFRESH_REUSE_REVOKED",
+        });
+        return;
+      }
+      if (result.reason === "revoked") {
+        res.status(403).json({ error: "Device has been revoked", code: "AGENT_REVOKED" });
+        return;
+      }
+      res.status(401).json({ error: "Invalid refresh token" });
+      return;
+    }
+
+    res.json(result.credentials);
+  });
+
+  // --- Authenticated Tenant Admin Endpoints ---
+  app.post("/api/agents/pair/approve", requireTenant, (req: AuthedRequest, res) => {
+    const parsed = PairApproveRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "Invalid approval request", details: parsed.error.flatten() });
+      return;
+    }
+
+    const result = store.approvePairing({
+      userCode: parsed.data.userCode,
+      tenantId: req.tenant!.tenantId,
+      label: parsed.data.label,
+      actor: req.tenant!.adminEmail,
+    });
+
+    if (!result.ok) {
+      const status = result.reason === "not_found" ? 404 : 409;
+      res.status(status).json({ error: `Pairing code ${result.reason}` });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      userCode: result.session.userCode,
+      hostname: result.session.hostname,
+      platform: result.session.platform,
+      label: result.session.approvedLabel,
+    });
+  });
+
+  app.get("/api/agents", requireTenant, (req: AuthedRequest, res) => {
+    const agents = store.listAgentsForTenant(req.tenant!.tenantId).map((agent) => ({
+      ...agent,
+      online: wsGateway.isAgentOnline(agent.agentId),
+    }));
+    res.json({ agents });
+  });
+
+  app.post("/api/agents/:agentId/revoke", requireTenant, async (req: AuthedRequest, res) => {
+    const agentId = String(req.params.agentId);
+    const reason =
+      typeof req.body?.reason === "string" && req.body.reason.trim()
+        ? req.body.reason.trim().slice(0, 120)
+        : "revoked_by_admin";
+
+    const revoked = store.revokeAgent(
+      agentId,
+      req.tenant!.tenantId,
+      req.tenant!.adminEmail,
+      reason
+    );
+    if (!revoked) {
+      res.status(404).json({ error: "Agent not found in this tenant" });
+      return;
+    }
+
+    await wsGateway.publishRevoke(agentId, reason);
+    res.json({ ok: true, agent: store.toPublicAgent(revoked) });
+  });
+
+  app.post("/api/agents/:agentId/check-update", requireTenant, async (req: AuthedRequest, res) => {
+    const agentId = String(req.params.agentId);
+    const agent = store.getAgent(agentId);
+    if (!agent) {
+      res.status(404).json({ error: "Agent not found" });
+      return;
+    }
+    if (agent.tenantId !== req.tenant!.tenantId) {
+      res.status(403).json({ error: "Forbidden: agent belongs to another tenant" });
+      return;
+    }
+    if (agent.revokedAt) {
+      res.status(409).json({ error: "Agent has been revoked" });
+      return;
+    }
+    store.audit({
+      tenantId: req.tenant!.tenantId,
+      actor: req.tenant!.adminEmail,
+      action: "AGENT_CHECK_UPDATE_REQUESTED",
+      agentId,
+    });
+    await wsGateway.publishCheckUpdate(agentId);
+    res.json({ ok: true, online: wsGateway.isAgentOnline(agentId) });
+  });
+
+  app.post("/api/agents/:agentId/restart", requireTenant, async (req: AuthedRequest, res) => {
+    const agentId = String(req.params.agentId);
+    const agent = store.getAgent(agentId);
+    if (!agent) {
+      res.status(404).json({ error: "Agent not found" });
+      return;
+    }
+    if (agent.tenantId !== req.tenant!.tenantId) {
+      res.status(403).json({ error: "Forbidden: agent belongs to another tenant" });
+      return;
+    }
+    if (agent.revokedAt) {
+      res.status(409).json({ error: "Agent has been revoked" });
+      return;
+    }
+    const reason =
+      typeof req.body?.reason === "string" && req.body.reason.trim()
+        ? req.body.reason.trim().slice(0, 120)
+        : "requested_by_admin";
+    store.audit({
+      tenantId: req.tenant!.tenantId,
+      actor: req.tenant!.adminEmail,
+      action: "AGENT_RESTART_REQUESTED",
+      agentId,
+      meta: { reason },
+    });
+    await wsGateway.publishRestart(agentId, reason);
+    res.json({ ok: true, online: wsGateway.isAgentOnline(agentId) });
+  });
+
+  app.post("/api/print-jobs", requireTenant, async (req: AuthedRequest, res) => {
+    const parsed = CreatePrintJobRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "Invalid print job request", details: parsed.error.flatten() });
+      return;
+    }
+
+    const { agentId, printerName, copies, scaleMode, label } = parsed.data;
+    const tenant = req.tenant!;
+    const agent = store.getAgent(agentId);
+
+    // Strict multi-tenant isolation: never allow cross-tenant routing
+    if (!agent) {
+      res.status(404).json({ error: "Agent not found" });
+      return;
+    }
+    if (agent.tenantId !== tenant.tenantId) {
+      store.audit({
+        tenantId: tenant.tenantId,
+        actor: tenant.adminEmail,
+        action: "SECURITY_CROSS_TENANT_DENIED",
+        agentId,
+      });
+      res.status(403).json({ error: "Forbidden: agent belongs to another tenant" });
+      return;
+    }
+    if (agent.revokedAt) {
+      res.status(409).json({ error: "Agent has been revoked" });
+      return;
+    }
+
+    // Validate printer strictly against OS-enumerated printers reported by the agent
+    const knownPrinter = agent.printers.some((p) => p.name === printerName);
+    if (!knownPrinter) {
+      res.status(400).json({
+        error: "Printer name not found in agent's registered OS printers",
+      });
+      return;
+    }
+
+    // Per-printer rate limit
+    const rl = printRateLimiter.consume(`${tenant.tenantId}:${agentId}:${printerName}`);
+    if (!rl.allowed) {
+      res.status(429).json({
+        error: "Print rate limit exceeded for this printer",
+        retryAfterMs: rl.retryAfterMs,
+      });
+      return;
+    }
+
+    const jobId = crypto.randomUUID();
+    const pdfBuffer = await generateLabelPdf(label, {
+      tenantName: tenant.name,
+      jobRef: jobId,
+    });
+
+    const { sha256 } = await objectStore.put({
+      jobId,
+      tenantId: tenant.tenantId,
+      agentId,
+      data: pdfBuffer,
+      ttlMs: config.blobTtlMs,
+    });
+
+    const now = Date.now();
+    const jobExpiresAt = now + config.jobTtlMs;
+    const online = wsGateway.isAgentOnline(agentId);
+
+    const job = store.createJob({
+      jobId,
+      tenantId: tenant.tenantId,
+      agentId,
+      printerName,
+      copies,
+      scaleMode,
+      sha256,
+      status: online ? "dispatched" : "queued",
+      title: label.title,
+      widthMm: label.widthMm,
+      heightMm: label.heightMm,
+      createdBy: tenant.adminEmail,
+      createdAt: now,
+      updatedAt: now,
+      expiresAt: jobExpiresAt,
+    });
+
+    store.audit({
+      tenantId: tenant.tenantId,
+      actor: tenant.adminEmail,
+      action: online ? "JOB_DISPATCHED" : "JOB_QUEUED_OFFLINE",
+      agentId,
+      jobId,
+      meta: { printerName, copies, size: `${label.widthMm}x${label.heightMm}mm` },
+    });
+
+    if (online) {
+      const expSec = Math.floor(Date.now() / 1000) + config.signedUrlTtlSec;
+      const sig = signBlobUrlParams(jobId, expSec, config.blobSigningSecret);
+      const baseUrl = getBaseUrl(req, config);
+      const downloadUrl = `${baseUrl}/api/blobs/${jobId}?exp=${expSec}&sig=${sig}`;
+
+      const msg: BrokerPrintJobMessage = {
+        type: "print.job",
+        jobId,
+        printerName,
+        downloadUrl,
+        sha256,
+        copies,
+        scaleMode,
+        expiresAt: jobExpiresAt,
+      };
+      await wsGateway.publishJob(agentId, msg);
+    }
+
+    res.status(201).json({
+      job,
+      agentOnline: online,
+      warning: online
+        ? undefined
+        : "Agent is offline. Use fallback PDF download if needed.",
+    });
+  });
+
+  app.post("/api/print-jobs/preview-pdf", requireTenant, async (req: AuthedRequest, res) => {
+    const parsed = LabelPayloadSchema.safeParse(req.body?.label ?? req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "Invalid label payload", details: parsed.error.flatten() });
+      return;
+    }
+
+    const ref = crypto.randomUUID();
+    const pdf = await generateLabelPdf(parsed.data, {
+      tenantName: req.tenant!.name,
+      jobRef: ref,
+    });
+
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename="etiqueta-${ref.slice(0, 8)}.pdf"`);
+    res.setHeader("Cache-Control", "no-store");
+    res.send(pdf);
+  });
+
+  app.get("/api/print-jobs", requireTenant, (req: AuthedRequest, res) => {
+    res.json({ jobs: store.listJobsForTenant(req.tenant!.tenantId) });
+  });
+
+  app.get("/api/audit-logs", requireTenant, (req: AuthedRequest, res) => {
+    res.json({ logs: store.listAuditLogs(req.tenant!.tenantId) });
+  });
+
+  // --- Data Plane: Short-Lived, Signed, Single-Use PDF Download ---
+  app.get("/api/blobs/:jobId", async (req, res) => {
+    const jobId = String(req.params.jobId);
+    const expSec = Number(req.query.exp);
+    const sig = typeof req.query.sig === "string" ? req.query.sig : "";
+
+    const sigCheck = verifyBlobUrlParams(
+      jobId,
+      expSec,
+      sig,
+      config.blobSigningSecret
+    );
+    if (!sigCheck.valid) {
+      res
+        .status(sigCheck.reason === "expired" ? 410 : 403)
+        .json({ error: `Signed URL ${sigCheck.reason}` });
+      return;
+    }
+
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      res.status(401).json({ error: "Missing agent Bearer token" });
+      return;
+    }
+    const claims = verifyJwt(
+      authHeader.slice("Bearer ".length).trim(),
+      config.jwtSecret
+    );
+    if (!claims) {
+      res.status(401).json({ error: "Invalid or expired agent token" });
+      return;
+    }
+
+    const job = store.getJob(jobId);
+    if (!job || job.agentId !== claims.sub || job.tenantId !== claims.tid) {
+      res.status(403).json({ error: "Forbidden for this agent" });
+      return;
+    }
+
+    const agent = store.getAgent(claims.sub);
+    if (!agent || agent.revokedAt) {
+      res.status(403).json({ error: "Agent revoked" });
+      return;
+    }
+
+    const consumed = await objectStore.getAndConsume(jobId);
+    if (!consumed.ok) {
+      const code =
+        consumed.reason === "not_found" ? 404 : 410;
+      res.status(code).json({ error: `Blob ${consumed.reason}` });
+      return;
+    }
+
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("X-Content-SHA256", consumed.sha256);
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Content-Length", String(consumed.data.length));
+    res.send(consumed.data);
+  });
+
+  // --- Serve Web Demo SaaS Console ---
+  app.use(express.static(config.webDemoDir));
+
+  return {
+    app,
+    server,
+    config,
+    store,
+    objectStore,
+    eventBus,
+    wsGateway,
+    releaseService,
+    listen(): Promise<{ port: number; baseUrl: string }> {
+      return new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(config.port, config.host, () => {
+          server.off("error", reject);
+          const addr = server.address();
+          const actualPort = typeof addr === "object" && addr ? addr.port : config.port;
+          resolve({
+            port: actualPort,
+            baseUrl: `http://127.0.0.1:${actualPort}`,
+          });
+        });
+      });
+    },
+    close(): Promise<void> {
+      wsGateway.close();
+      objectStore.close();
+      return new Promise((resolve) => {
+        if (!server.listening) {
+          resolve();
+          return;
+        }
+        server.close(() => resolve());
+      });
+    },
+  };
+}

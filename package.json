@@ -1,0 +1,30 @@
+{
+  "name": "alo-printer",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Alô Printer — Secure Cloud Print Broker, Cross-Platform Agent & SaaS Demo Console",
+  "workspaces": [
+    "shared",
+    "broker",
+    "agent"
+  ],
+  "scripts": {
+    "build": "npm run build --workspace=shared && npm run build --workspace=broker && npm run build --workspace=agent",
+    "dev:broker": "tsx watch broker/src/index.ts",
+    "dev:agent": "tsx agent/src/index.ts",
+    "start:broker": "node broker/dist/index.js",
+    "start:agent": "node agent/dist/index.js",
+    "keys:updater": "node scripts/generate-updater-keys.mjs",
+    "bundle:agent": "node scripts/build-agent-bundle.mjs",
+    "test": "tsx --test tests/e2e.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.25.0",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

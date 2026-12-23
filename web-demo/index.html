@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Alô Printer — Console SaaS de Impressão Direta</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo-mark" aria-hidden="true">AP</div>
+        <div>
+          <h1>Alô Printer</h1>
+          <p class="subtitle">Cloud Print Broker · Zero portas abertas · Multi-tenant</p>
+        </div>
+      </div>
+
+      <div class="tenant-picker">
+        <label for="tenantSelect">Tenant ativo (simula login SaaS)</label>
+        <select id="tenantSelect" aria-label="Selecionar tenant"></select>
+      </div>
+    </header>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <main class="grid">
+      <!-- Hero Card: Smart OS Download -->
+      <section class="card full download-hero" id="downloadCard">
+        <div class="hero-top">
+          <div>
+            <div class="hero-badge-row">
+              <span class="pill success">Distribuição Direta SaaS</span>
+              <span id="releaseVersionPill" class="pill">carregando versão...</span>
+            </div>
+            <h2 class="hero-title">Baixar Alô Printer</h2>
+            <p id="detectedOsText" class="muted" style="margin:6px 0 0">
+              Detectando o sistema operacional e arquitetura do seu dispositivo...
+            </p>
+          </div>
+
+          <div class="hero-cta">
+            <a id="primaryDownloadBtn" class="btn primary download-btn" href="/api/releases/download/win32-x64">
+              Baixar Instalador
+            </a>
+            <span id="primaryDownloadMeta" class="audit-meta">Verificando SHA-256...</span>
+          </div>
+        </div>
+
+        <div id="mobileNotice" class="mobile-notice hidden">
+          Você está em um celular ou tablet. Instale o <strong>Alô Printer</strong> no computador onde a impressora de etiquetas está conectada — depois disso você pode imprimir direto deste celular pela mesma conta.
+        </div>
+
+        <details class="other-platforms">
+          <summary>Outras plataformas (Windows, macOS Apple Silicon / Intel, Linux) e checksums SHA-256</summary>
+          <div id="otherPlatformsGrid" class="platform-grid"></div>
+        </details>
+
+        <div class="onboarding-strip">
+          <div class="step"><strong>1. Baixe e instale</strong><span>Sem precisar de permissão de Administrador</span></div>
+          <div class="step"><strong>2. Pareie em 10 segundos</strong><span>Digite o código de 6 dígitos no card abaixo</span></div>
+          <div class="step"><strong>3. Atualiza sozinho</strong><span>Baixa em segundo plano com assinatura Ed25519 e aplica ao reiniciar</span></div>
+        </div>
+      </section>
+
+      <!-- Card 1: Pair Agent -->
+      <section class="card">
+        <div class="card-header">
+          <h2>1. Parear Computador</h2>
+          <span class="pill">OAuth Device Flow</span>
+        </div>
+        <p class="muted">
+          Inicie o <code>alo-printer-agent</code> no PC da impressora e digite o código de 6 dígitos exibido no terminal.
+        </p>
+        <form id="pairForm" class="stack">
+          <div class="row">
+            <div class="field">
+              <label for="userCode">Código (XXX-XXX)</label>
+              <input id="userCode" type="text" placeholder="K7M-4P2" maxlength="9" required />
+            </div>
+            <div class="field grow">
+              <label for="agentLabel">Identificação do posto</label>
+              <input id="agentLabel" type="text" placeholder="Ex.: PC Estoque" maxlength="80" required />
+            </div>
+          </div>
+          <button type="submit" class="btn primary">Aprovar e Parear</button>
+        </form>
+      </section>
+
+      <!-- Card 2: Print Label -->
+      <section class="card">
+        <div class="card-header">
+          <h2>2. Imprimir Etiqueta</h2>
+          <span class="pill success">PDF Exato + SHA-256</span>
+        </div>
+        <form id="printForm" class="stack">
+          <div class="row">
+            <div class="field grow">
+              <label for="printAgent">Agente conectado</label>
+              <select id="printAgent" required>
+                <option value="">Nenhum agente online</option>
+              </select>
+            </div>
+            <div class="field grow">
+              <label for="printPrinter">Impressora</label>
+              <select id="printPrinter" required>
+                <option value="">Selecione um agente</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="row">
+            <div class="field">
+              <label for="sizePreset">Tamanho</label>
+              <select id="sizePreset">
+                <option value="60x40">60 × 40 mm</option>
+                <option value="100x50">100 × 50 mm</option>
+                <option value="50x30">50 × 30 mm</option>
+                <option value="100x150">100 × 150 mm</option>
+              </select>
+            </div>
+            <div class="field small">
+              <label for="copies">Cópias</label>
+              <input id="copies" type="number" min="1" max="50" value="1" required />
+            </div>
+            <div class="field">
+              <label for="scaleMode">Escala</label>
+              <select id="scaleMode">
+                <option value="noscale">100% Real (noscale)</option>
+                <option value="fit">Ajustar (fit)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="labelTitle">Título do Produto</label>
+            <input id="labelTitle" type="text" value="Molho Verde Artesanal 500g" maxlength="80" required />
+          </div>
+          <div class="row">
+            <div class="field grow">
+              <label for="labelSubtitle">Subtítulo / Observação</label>
+              <input id="labelSubtitle" type="text" value="Manter refrigerado (2°C a 6°C)" maxlength="80" />
+            </div>
+            <div class="field">
+              <label for="labelSku">SKU</label>
+              <input id="labelSku" type="text" value="MOL-500-VD" maxlength="40" />
+            </div>
+          </div>
+          <div class="row">
+            <div class="field grow">
+              <label for="labelBatch">Lote</label>
+              <input id="labelBatch" type="text" value="L2026-12A" maxlength="40" />
+            </div>
+            <div class="field grow">
+              <label for="labelExpiry">Validade</label>
+              <input id="labelExpiry" type="text" value="05/01/2027" maxlength="30" />
+            </div>
+          </div>
+
+          <div class="actions">
+            <button type="submit" class="btn primary">Imprimir Direto</button>
+            <button type="button" id="calibrationBtn" class="btn ghost">Etiqueta de Teste (Alinhamento)</button>
+            <button type="button" id="previewPdfBtn" class="btn ghost">Baixar PDF (Fallback)</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- Card 3: Connected Agents -->
+      <section class="card full">
+        <div class="card-header">
+          <h2>Agentes e Impressoras deste Tenant</h2>
+          <span id="agentCount" class="pill">0 dispositivos</span>
+        </div>
+        <div id="agentsContainer" class="agents-list">
+          <p class="empty">Nenhum computador pareado neste tenant ainda.</p>
+        </div>
+      </section>
+
+      <!-- Card 4: Jobs -->
+      <section class="card">
+        <div class="card-header">
+          <h2>Fila de Impressão</h2>
+          <span class="pill">Tempo real</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Job</th>
+                <th>Etiqueta / Impressora</th>
+                <th>SHA-256</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="jobsBody">
+              <tr><td colspan="4" class="empty">Nenhuma impressão enviada ainda.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Card 5: Audit Logs -->
+      <section class="card">
+        <div class="card-header">
+          <h2>Auditoria &amp; Segurança</h2>
+          <span class="pill">Sem PDF em log</span>
+        </div>
+        <div id="auditList" class="audit-list">
+          <p class="empty">Sem eventos registrados.</p>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

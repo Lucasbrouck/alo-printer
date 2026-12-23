@@ -1,0 +1,10 @@
+node_modules/
+dist/
+dist-release/
+.env
+.env.*
+.alo-printer-data/
+*.log
+*.dpapi
+.DS_Store
+Thumbs.db

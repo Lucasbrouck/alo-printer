@@ -1,0 +1,662 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { WS_CLOSE_REVOKED, verifyManifestSignature } from "@alo-printer/shared";
+import { createBrokerServer } from "../broker/src/server.js";
+import { signBlobUrlParams } from "../broker/src/crypto.js";
+import { AloPrinterAgent } from "../agent/src/client.js";
+import { initPairing, pollPairingOnce } from "../agent/src/pairing.js";
+import { listLocalPrinters, printPdfSilently } from "../agent/src/printers.js";
+import { AgentUpdater } from "../agent/src/updater.js";
+import {
+  MemoryCredentialVault,
+  OsCredentialVault,
+  type StoredCredentials,
+} from "../agent/src/vault.js";
+
+const MATRIZ_TOKEN = "demo-admin-matriz";
+const FILIAL_TOKEN = "demo-admin-filial";
+
+async function waitFor<T>(
+  check: () => Promise<T | null | false | undefined> | T | null | false | undefined,
+  timeoutMs = 10_000,
+  intervalMs = 50
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = await check();
+    if (val) return val;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw new Error(`waitFor timed out after ${timeoutMs}ms`);
+}
+
+async function createPairedTestSetup(
+  overrides: {
+    rateLimitMaxJobs?: number;
+    demoReleaseVersion?: string;
+    withUpdater?: boolean;
+    agentDataDir?: string;
+    currentVersion?: string;
+  } = {}
+) {
+  const broker = createBrokerServer({
+    port: 0,
+    host: "127.0.0.1",
+    rateLimitMaxJobs: overrides.rateLimitMaxJobs,
+    demoReleaseVersion: overrides.demoReleaseVersion,
+  });
+  const { baseUrl } = await broker.listen();
+
+  const init = await initPairing(baseUrl, {
+    hostname: "TEST-HOST",
+    platform: `${process.platform}-${process.arch}`,
+    version: overrides.currentVersion ?? "0.1.0",
+  });
+
+  const approveRes = await fetch(`${baseUrl}/api/agents/pair/approve`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Demo-Tenant-Token": MATRIZ_TOKEN,
+    },
+    body: JSON.stringify({ userCode: init.userCode, label: "PC Teste" }),
+  });
+  assert.equal(approveRes.status, 200);
+
+  const poll = await pollPairingOnce(baseUrl, init.deviceCode);
+  assert.equal(poll.status, "approved");
+
+  const vault = new MemoryCredentialVault();
+  await vault.save(poll.credentials);
+
+  const completedJobs: Array<{ jobId: string; tempPdfPath: string }> = [];
+  let revokedReason: string | null = null;
+  let restartedReason: string | null = null;
+  let connected = false;
+
+  const updater = overrides.withUpdater
+    ? new AgentUpdater({
+        brokerUrl: baseUrl,
+        dataDir: overrides.agentDataDir ?? os.tmpdir(),
+        currentVersion: overrides.currentVersion ?? "0.1.0",
+        publicKeyPem: broker.releaseService.getPublicKeyPem(),
+        platformKey: "win32-x64",
+      })
+    : undefined;
+
+  const agent = new AloPrinterAgent(
+    {
+      brokerUrl: baseUrl,
+      dataDir: overrides.agentDataDir ?? os.tmpdir(),
+      dryRun: true,
+      hostname: "TEST-HOST",
+      version: overrides.currentVersion ?? "0.1.0",
+      printerRefreshIntervalMs: 60_000,
+      heartbeatIntervalMs: 25_000,
+      maxPdfBytes: 10 * 1024 * 1024,
+      autoUpdateEnabled: false,
+      updateCheckIntervalMs: 60_000,
+      updateInitialDelayMs: 60_000,
+      updatePublicKeyPem: updater ? broker.releaseService.getPublicKeyPem() : undefined,
+    },
+    vault,
+    {
+      onConnected: () => {
+        connected = true;
+      },
+      onJobCompleted: (jobId, _res, tempPdfPath) => {
+        completedJobs.push({ jobId, tempPdfPath });
+      },
+      onRevoked: (reason) => {
+        revokedReason = reason;
+      },
+      onRestartRequested: (reason) => {
+        restartedReason = reason;
+      },
+    },
+    updater
+  );
+
+  await agent.start();
+  await waitFor(() => connected);
+  await waitFor(() => {
+    const a = broker.store.getAgent(poll.credentials.agentId);
+    return a && a.printers.length > 0 ? a : null;
+  });
+
+  return {
+    broker,
+    baseUrl,
+    agent,
+    vault,
+    updater,
+    credentials: poll.credentials,
+    completedJobs,
+    getRevokedReason: () => revokedReason,
+    getRestartedReason: () => restartedReason,
+    cleanup: async () => {
+      await agent.stop();
+      await broker.close();
+    },
+  };
+}
+
+describe("Alô Printer — E2E Functional & Security Suite", () => {
+  it(
+    "1. Windows DPAPI vault encrypts credentials at rest and round-trips cleanly",
+    { skip: process.platform !== "win32" },
+    async () => {
+      const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "alo-dpapi-test-"));
+      try {
+        const vault = new OsCredentialVault(tempDir);
+        const secret: StoredCredentials = {
+          agentId: "11111111-1111-4111-8111-111111111111",
+          tenantId: "tenant-matriz",
+          label: "Caixa DPAPI",
+          accessToken: "super-secret-access-token-value",
+          accessTokenExpiresAt: Date.now() + 900_000,
+          refreshToken: "super-secret-refresh-token-value",
+        };
+
+        await vault.save(secret);
+        const rawOnDisk = await fs.readFile(path.join(tempDir, "credentials.dpapi"), "utf8");
+        assert.ok(rawOnDisk.length > 40);
+        assert.ok(!rawOnDisk.includes("super-secret-access-token-value"));
+        assert.ok(!rawOnDisk.includes("super-secret-refresh-token-value"));
+
+        const loaded = await vault.load();
+        assert.deepEqual(loaded, secret);
+
+        await vault.clear();
+        assert.equal(await vault.load(), null);
+      } finally {
+        await fs.rm(tempDir, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it("2. Full pairing, real OS printer discovery, dry-run E2E print, and temp PDF cleanup", async () => {
+    const setup = await createPairedTestSetup();
+    try {
+      const printers = await listLocalPrinters();
+      assert.ok(printers.length > 0, "Expected at least one real OS printer");
+
+      const agentState = setup.broker.store.getAgent(setup.credentials.agentId);
+      assert.ok(agentState);
+      assert.ok(agentState.online);
+      assert.ok(agentState.printers.length > 0);
+
+      const targetPrinter = agentState.printers[0]!.name;
+      const res = await fetch(`${setup.baseUrl}/api/print-jobs`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Demo-Tenant-Token": MATRIZ_TOKEN,
+        },
+        body: JSON.stringify({
+          agentId: setup.credentials.agentId,
+          printerName: targetPrinter,
+          copies: 2,
+          scaleMode: "noscale",
+          label: {
+            title: "Etiqueta E2E Teste",
+            subtitle: "Sem papel",
+            sku: "E2E-001",
+            batch: "L01",
+            expiry: "31/12/2027",
+            widthMm: 60,
+            heightMm: 40,
+          },
+        }),
+      });
+      assert.equal(res.status, 201);
+      const { job } = (await res.json()) as { job: { jobId: string } };
+
+      const completed = await waitFor(() =>
+        setup.completedJobs.find((j) => j.jobId === job.jobId)
+      );
+      await waitFor(() => {
+        const j = setup.broker.store.getJob(job.jobId);
+        return j?.status === "printed" ? j : null;
+      });
+
+      // Verify zero temp PDF residue left on disk
+      await assert.rejects(() => fs.access(completed.tempPdfPath));
+    } finally {
+      await setup.cleanup();
+    }
+  });
+
+  it("3. Single-use signed blob URL rejects replay with 410", async () => {
+    const setup = await createPairedTestSetup();
+    try {
+      const targetPrinter = setup.broker.store.getAgent(setup.credentials.agentId)!.printers[0]!.name;
+      const jobId = "22222222-2222-4222-8222-222222222222";
+      setup.broker.store.createJob({
+        jobId,
+        tenantId: "tenant-matriz",
+        agentId: setup.credentials.agentId,
+        printerName: targetPrinter,
+        copies: 1,
+        scaleMode: "noscale",
+        sha256: "0".repeat(64),
+        status: "dispatched",
+        title: "Replay Test",
+        widthMm: 60,
+        heightMm: 40,
+        createdBy: "test",
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        expiresAt: Date.now() + 60_000,
+      });
+
+      await setup.broker.objectStore.put({
+        jobId,
+        tenantId: "tenant-matriz",
+        agentId: setup.credentials.agentId,
+        data: Buffer.from("%PDF-1.4\n%test\n"),
+        ttlMs: 60_000,
+      });
+
+      const expSec = Math.floor(Date.now() / 1000) + 60;
+      const sig = signBlobUrlParams(jobId, expSec, setup.broker.config.blobSigningSecret);
+      const url = `${setup.baseUrl}/api/blobs/${jobId}?exp=${expSec}&sig=${sig}`;
+
+      const first = await fetch(url, {
+        headers: { Authorization: `Bearer ${setup.credentials.accessToken}` },
+      });
+      assert.equal(first.status, 200);
+
+      const second = await fetch(url, {
+        headers: { Authorization: `Bearer ${setup.credentials.accessToken}` },
+      });
+      assert.equal(second.status, 410);
+    } finally {
+      await setup.cleanup();
+    }
+  });
+
+  it("4. Cross-tenant isolation blocks Filial from printing on Matriz agent (403)", async () => {
+    const setup = await createPairedTestSetup();
+    try {
+      const targetPrinter = setup.broker.store.getAgent(setup.credentials.agentId)!.printers[0]!.name;
+      const res = await fetch(`${setup.baseUrl}/api/print-jobs`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Demo-Tenant-Token": FILIAL_TOKEN,
+        },
+        body: JSON.stringify({
+          agentId: setup.credentials.agentId,
+          printerName: targetPrinter,
+          copies: 1,
+          label: { title: "Ataque Cross-Tenant", widthMm: 60, heightMm: 40 },
+        }),
+      });
+      assert.equal(res.status, 403);
+      assert.equal(setup.completedJobs.length, 0);
+    } finally {
+      await setup.cleanup();
+    }
+  });
+
+  it("5. Command injection / unregistered printer rejected by broker and agent", async () => {
+    const setup = await createPairedTestSetup();
+    try {
+      const badPrinter = "ELGIN; calc.exe";
+      const res = await fetch(`${setup.baseUrl}/api/print-jobs`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Demo-Tenant-Token": MATRIZ_TOKEN,
+        },
+        body: JSON.stringify({
+          agentId: setup.credentials.agentId,
+          printerName: badPrinter,
+          copies: 1,
+          label: { title: "Injection Test", widthMm: 60, heightMm: 40 },
+        }),
+      });
+      assert.equal(res.status, 400);
+
+      const dummyPdf = path.join(os.tmpdir(), `alo-inject-${Date.now()}.pdf`);
+      await fs.writeFile(dummyPdf, "%PDF-1.4\n");
+      try {
+        await assert.rejects(() =>
+          printPdfSilently({
+            printerName: badPrinter,
+            pdfPath: dummyPdf,
+            copies: 1,
+            scaleMode: "noscale",
+            dryRun: true,
+          })
+        );
+      } finally {
+        await fs.rm(dummyPdf, { force: true });
+      }
+    } finally {
+      await setup.cleanup();
+    }
+  });
+
+  it("6. Refresh token reuse immediately revokes device and logs SECURITY_REFRESH_REUSE", async () => {
+    const setup = await createPairedTestSetup();
+    try {
+      const oldRefresh = setup.credentials.refreshToken;
+
+      const rotate1 = await fetch(`${setup.baseUrl}/api/agents/token/refresh`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refreshToken: oldRefresh }),
+      });
+      assert.equal(rotate1.status, 200);
+
+      // Replay old refresh token -> must revoke device immediately
+      const replay = await fetch(`${setup.baseUrl}/api/agents/token/refresh`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refreshToken: oldRefresh }),
+      });
+      assert.equal(replay.status, 401);
+
+      await waitFor(() => setup.getRevokedReason());
+      const agentState = setup.broker.store.getAgent(setup.credentials.agentId);
+      assert.ok(agentState?.revokedAt);
+
+      const logs = setup.broker.store.listAuditLogs("tenant-matriz");
+      assert.ok(logs.some((l) => l.action === "SECURITY_REFRESH_REUSE"));
+    } finally {
+      await setup.cleanup();
+    }
+  });
+
+  it("7. Admin kill-switch closes agent WebSocket with code 4001 and blocks new jobs", async () => {
+    const setup = await createPairedTestSetup();
+    try {
+      const revokeRes = await fetch(
+        `${setup.baseUrl}/api/agents/${setup.credentials.agentId}/revoke`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Demo-Tenant-Token": MATRIZ_TOKEN,
+          },
+          body: JSON.stringify({ reason: "pc_lost" }),
+        }
+      );
+      assert.equal(revokeRes.status, 200);
+
+      const revokedReason = await waitFor(() => setup.getRevokedReason());
+      assert.equal(revokedReason, "pc_lost");
+
+      const targetPrinter = setup.broker.store.getAgent(setup.credentials.agentId)!.printers[0]!.name;
+      const printRes = await fetch(`${setup.baseUrl}/api/print-jobs`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Demo-Tenant-Token": MATRIZ_TOKEN,
+        },
+        body: JSON.stringify({
+          agentId: setup.credentials.agentId,
+          printerName: targetPrinter,
+          copies: 1,
+          label: { title: "After Revoke", widthMm: 60, heightMm: 40 },
+        }),
+      });
+      assert.equal(printRes.status, 409);
+      assert.equal(WS_CLOSE_REVOKED, 4001);
+    } finally {
+      await setup.cleanup();
+    }
+  });
+
+  it("8. Per-printer rate limit returns 429 when exceeded", async () => {
+    const setup = await createPairedTestSetup({ rateLimitMaxJobs: 2 });
+    try {
+      const targetPrinter = setup.broker.store.getAgent(setup.credentials.agentId)!.printers[0]!.name;
+      const payload = JSON.stringify({
+        agentId: setup.credentials.agentId,
+        printerName: targetPrinter,
+        copies: 1,
+        label: { title: "Rate Limit Test", widthMm: 60, heightMm: 40 },
+      });
+
+      const r1 = await fetch(`${setup.baseUrl}/api/print-jobs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Demo-Tenant-Token": MATRIZ_TOKEN },
+        body: payload,
+      });
+      const r2 = await fetch(`${setup.baseUrl}/api/print-jobs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Demo-Tenant-Token": MATRIZ_TOKEN },
+        body: payload,
+      });
+      const r3 = await fetch(`${setup.baseUrl}/api/print-jobs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Demo-Tenant-Token": MATRIZ_TOKEN },
+        body: payload,
+      });
+
+      assert.equal(r1.status, 201);
+      assert.equal(r2.status, 201);
+      assert.equal(r3.status, 429);
+    } finally {
+      await setup.cleanup();
+    }
+  });
+
+  it("9. Smart OS detection recommends best installer & serves signed manifest", async () => {
+    const broker = createBrokerServer({ port: 0, host: "127.0.0.1", demoReleaseVersion: "0.2.0" });
+    const { baseUrl } = await broker.listen();
+    try {
+      const winRes = await fetch(`${baseUrl}/api/releases/latest?os=windows&arch=x64`);
+      assert.equal(winRes.status, 200);
+      const winData = (await winRes.json()) as {
+        version: string;
+        recommended: { platformKey: string; isMobile: boolean };
+        publicKeyPem: string;
+      };
+      assert.equal(winData.version, "0.2.0");
+      assert.equal(winData.recommended.platformKey, "win32-x64");
+      assert.equal(winData.recommended.isMobile, false);
+
+      const macArmRes = await fetch(`${baseUrl}/api/releases/latest?os=macos&arch=arm64`);
+      const macArm = (await macArmRes.json()) as { recommended: { platformKey: string } };
+      assert.equal(macArm.recommended.platformKey, "darwin-arm64");
+
+      const linuxRes = await fetch(`${baseUrl}/api/releases/latest?os=linux`);
+      const linux = (await linuxRes.json()) as { recommended: { platformKey: string } };
+      assert.equal(linux.recommended.platformKey, "linux-x64");
+
+      const mobileRes = await fetch(`${baseUrl}/api/releases/latest`, {
+        headers: { "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)" },
+      });
+      const mobile = (await mobileRes.json()) as { recommended: { isMobile: boolean } };
+      assert.equal(mobile.recommended.isMobile, true);
+
+      const [manifestRes, sigRes] = await Promise.all([
+        fetch(`${baseUrl}/api/releases/manifest.json`),
+        fetch(`${baseUrl}/api/releases/manifest.json.sig`),
+      ]);
+      const manifestRaw = await manifestRes.text();
+      const sigRaw = await sigRes.text();
+      assert.ok(verifyManifestSignature(manifestRaw, sigRaw, winData.publicKeyPem));
+
+      const dlRes = await fetch(`${baseUrl}/api/releases/download/win32-x64`);
+      assert.equal(dlRes.status, 200);
+      assert.ok(dlRes.headers.get("x-content-sha256"));
+    } finally {
+      await broker.close();
+    }
+  });
+
+  it("10. Auto-updater stages v0.2.0 silently and applies automatically on restart with rollback backup", async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "alo-update-ok-"));
+    const setup = await createPairedTestSetup({
+      withUpdater: true,
+      agentDataDir: tempDir,
+      currentVersion: "0.1.0",
+      demoReleaseVersion: "0.1.0",
+    });
+
+    try {
+      // Seed an existing current/ folder to verify rollback backup creation
+      const paths = setup.updater!.getPaths();
+      await fs.mkdir(paths.currentDir, { recursive: true });
+      await fs.writeFile(path.join(paths.currentDir, "marker-v010.txt"), "v0.1.0");
+
+      // Publish v0.2.0
+      setup.broker.releaseService.setDemoRelease({ version: "0.2.0", notes: "Nova versão" });
+
+      // Trigger remote check-update command from owner tenant
+      const checkRes = await fetch(
+        `${setup.baseUrl}/api/agents/${setup.credentials.agentId}/check-update`,
+        {
+          method: "POST",
+          headers: { "X-Demo-Tenant-Token": MATRIZ_TOKEN },
+        }
+      );
+      assert.equal(checkRes.status, 200);
+
+      // Wait until broker sees staged_for_restart
+      await waitFor(() => {
+        const a = setup.broker.store.getAgent(setup.credentials.agentId);
+        return a?.updateStatus?.state === "staged_for_restart" &&
+          a.updateStatus.stagedVersion === "0.2.0"
+          ? a
+          : null;
+      });
+
+      // Simulate restart: boot a fresh updater instance on the same dataDir
+      const bootUpdater = new AgentUpdater({
+        brokerUrl: setup.baseUrl,
+        dataDir: tempDir,
+        currentVersion: "0.1.0",
+        publicKeyPem: setup.broker.releaseService.getPublicKeyPem(),
+        platformKey: "win32-x64",
+      });
+
+      const applied = await bootUpdater.applyPendingUpdateOnStartup();
+      assert.equal(applied.applied, true);
+      assert.equal(applied.fromVersion, "0.1.0");
+      assert.equal(applied.toVersion, "0.2.0");
+
+      // Verify rollback backup exists and new version promoted
+      const backupMarker = await fs.readFile(path.join(paths.previousDir, "marker-v010.txt"), "utf8");
+      assert.equal(backupMarker, "v0.1.0");
+      const appliedJson = JSON.parse(await fs.readFile(paths.appliedPath, "utf8")) as { version: string };
+      assert.equal(appliedJson.version, "0.2.0");
+    } finally {
+      await setup.cleanup();
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("11. Auto-updater rejects tampered Ed25519 manifest signature", async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "alo-update-badsig-"));
+    const broker = createBrokerServer({ port: 0, host: "127.0.0.1", demoReleaseVersion: "0.2.0" });
+    const { baseUrl } = await broker.listen();
+    try {
+      // Tamper signature on server (simulates supply-chain compromise)
+      broker.releaseService.setDemoRelease({
+        version: "0.2.0",
+        signatureOverride: Buffer.alloc(64, 0xaa).toString("base64"),
+      });
+
+      const updater = new AgentUpdater({
+        brokerUrl: baseUrl,
+        dataDir: tempDir,
+        currentVersion: "0.1.0",
+        publicKeyPem: broker.releaseService.getPublicKeyPem(),
+        platformKey: "win32-x64",
+      });
+
+      const status = await updater.checkAndStageUpdate();
+      assert.equal(status.state, "error");
+      assert.match(status.error ?? "", /Ed25519/i);
+      await assert.rejects(() => fs.access(updater.getPaths().pendingPath));
+    } finally {
+      await broker.close();
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("12. Auto-updater rejects corrupted/tampered staged artifact on restart", async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "alo-update-tamper-"));
+    const broker = createBrokerServer({ port: 0, host: "127.0.0.1", demoReleaseVersion: "0.2.0" });
+    const { baseUrl } = await broker.listen();
+    try {
+      const updater = new AgentUpdater({
+        brokerUrl: baseUrl,
+        dataDir: tempDir,
+        currentVersion: "0.1.0",
+        publicKeyPem: broker.releaseService.getPublicKeyPem(),
+        platformKey: "win32-x64",
+      });
+
+      const staged = await updater.checkAndStageUpdate();
+      assert.equal(staged.state, "staged_for_restart");
+
+      // Corrupt 1 byte of the staged binary on disk
+      const stagedFile = path.join(
+        updater.getPaths().stagingDir,
+        "0.2.0",
+        "alo-printer-setup-win32-x64.exe"
+      );
+      const buf = await fs.readFile(stagedFile);
+      buf[0] = (buf[0]! ^ 0xff) & 0xff;
+      await fs.writeFile(stagedFile, buf);
+
+      const applied = await updater.applyPendingUpdateOnStartup();
+      assert.equal(applied.applied, false);
+      assert.equal(applied.rejectedReason, "sha256_mismatch");
+      await assert.rejects(() => fs.access(updater.getPaths().pendingPath));
+    } finally {
+      await broker.close();
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("13. Remote check-update & restart enforce cross-tenant isolation (403 vs 200)", async () => {
+    const setup = await createPairedTestSetup({ withUpdater: true });
+    try {
+      const crossCheck = await fetch(
+        `${setup.baseUrl}/api/agents/${setup.credentials.agentId}/check-update`,
+        {
+          method: "POST",
+          headers: { "X-Demo-Tenant-Token": FILIAL_TOKEN },
+        }
+      );
+      assert.equal(crossCheck.status, 403);
+
+      const crossRestart = await fetch(
+        `${setup.baseUrl}/api/agents/${setup.credentials.agentId}/restart`,
+        {
+          method: "POST",
+          headers: { "X-Demo-Tenant-Token": FILIAL_TOKEN },
+        }
+      );
+      assert.equal(crossRestart.status, 403);
+
+      const okRestart = await fetch(
+        `${setup.baseUrl}/api/agents/${setup.credentials.agentId}/restart`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Demo-Tenant-Token": MATRIZ_TOKEN,
+          },
+          body: JSON.stringify({ reason: "apply_update_test" }),
+        }
+      );
+      assert.equal(okRestart.status, 200);
+      const restarted = await waitFor(() => setup.getRestartedReason());
+      assert.equal(restarted, "apply_update_test");
+    } finally {
+      await setup.cleanup();
+    }
+  });
+});

@@ -1,0 +1,172 @@
+name: Release Alô Printer Agent
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g., v0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Build & Security E2E Verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+      - run: npm ci
+      - run: npm run build
+      - name: Run E2E functional & security tests (dry-run)
+        env:
+          ALO_PRINTER_DRY_RUN: "1"
+        run: npm test
+
+  build-installers:
+    name: Build ${{ matrix.platform_key }}
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform_key: win32-x64
+            binary_name: alo-printer-agent.exe
+          - os: macos-14
+            platform_key: darwin-arm64
+            binary_name: alo-printer-agent
+          - os: macos-15-intel
+            platform_key: darwin-x64
+            binary_name: alo-printer-agent
+            optional: true
+          - os: ubuntu-latest
+            platform_key: linux-x64
+            binary_name: alo-printer-agent
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.optional == true }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - run: npm ci
+      - run: npm run build
+      - run: npm run bundle:agent
+
+      - name: Build Node.js SEA blob
+        working-directory: dist-release
+        run: node --experimental-sea-config sea-config.json
+
+      - name: Inject SEA blob (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          cp "$(command -v node)" "dist-release/${{ matrix.binary_name }}"
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            codesign --remove-signature "dist-release/${{ matrix.binary_name }}" || true
+            npx --yes postject "dist-release/${{ matrix.binary_name }}" NODE_SEA_BLOB dist-release/sea-prep.blob \
+              --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2 \
+              --macho-segment-name NODE_SEA
+            if [ -n "${{ secrets.APPLE_SIGNING_IDENTITY }}" ]; then
+              codesign --force --options runtime --timestamp --sign "${{ secrets.APPLE_SIGNING_IDENTITY }}" "dist-release/${{ matrix.binary_name }}"
+            else
+              codesign --sign - "dist-release/${{ matrix.binary_name }}"
+            fi
+          else
+            npx --yes postject "dist-release/${{ matrix.binary_name }}" NODE_SEA_BLOB dist-release/sea-prep.blob \
+              --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2
+          fi
+          chmod +x "dist-release/${{ matrix.binary_name }}"
+
+      - name: Inject SEA blob (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $nodePath = (Get-Command node).Source
+          Copy-Item $nodePath "dist-release/${{ matrix.binary_name }}"
+          npx --yes postject "dist-release/${{ matrix.binary_name }}" NODE_SEA_BLOB dist-release/sea-prep.blob `
+            --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2
+
+      - name: Package Windows per-user installer (.exe via Inno Setup)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.version || github.ref_name }}"
+          $ver = $tag.TrimStart("v")
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) {
+            choco install innosetup --no-progress -y | Out-Null
+          }
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          & $iscc "/DAppVersion=$ver" packaging\windows\alo-printer.iss
+          # Optional Windows Code Signing (set AZURE_SIGNING_* or WINDOWS_CERT_BASE64 secrets in production)
+          if ($env:WINDOWS_SIGN_COMMAND) {
+            Invoke-Expression $env:WINDOWS_SIGN_COMMAND
+          }
+
+      - name: Package macOS archive (.tar.gz + LaunchAgent plist)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          mkdir -p release-artifacts
+          cp packaging/macos/com.aloprinter.agent.plist dist-release/
+          tar -czf "release-artifacts/alo-printer-${{ matrix.platform_key }}.tar.gz" -C dist-release "${{ matrix.binary_name }}" com.aloprinter.agent.plist
+
+      - name: Package Linux archive (.tar.gz + systemd user unit)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p release-artifacts
+          cp packaging/linux/alo-printer.service dist-release/
+          tar -czf "release-artifacts/alo-printer-${{ matrix.platform_key }}.tar.gz" -C dist-release "${{ matrix.binary_name }}" alo-printer.service
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-${{ matrix.platform_key }}
+          path: release-artifacts/*
+
+  publish-release:
+    name: Sign Manifest (Ed25519) & Publish GitHub Release
+    needs: build-installers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate & sign canonical manifest.json
+        env:
+          UPDATER_ED25519_PRIVATE_KEY: ${{ secrets.UPDATER_ED25519_PRIVATE_KEY }}
+        run: |
+          TAG="${{ github.event.inputs.version || github.ref_name }}"
+          node scripts/sign-manifest.mjs \
+            --version "$TAG" \
+            --dir release-artifacts \
+            --base-url "https://github.com/${{ github.repository }}/releases/download/${TAG}" \
+            --notes "Alô Printer ${TAG} — Build automático multiplataforma assinado com Ed25519." \
+            --out-dir release-artifacts
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.version || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            release-artifacts/*

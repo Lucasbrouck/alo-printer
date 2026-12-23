@@ -1,0 +1,533 @@
+import crypto from "node:crypto";
+import type {
+  AgentUpdateStatus,
+  JobStatusValue,
+  PrinterInfo,
+  ScaleMode,
+} from "@alo-printer/shared";
+import {
+  generateOpaqueToken,
+  generateUserCode,
+  normalizeUserCode,
+  sha256Hex,
+  signJwt,
+} from "./crypto.js";
+
+export interface TenantRecord {
+  tenantId: string;
+  name: string;
+  demoToken: string;
+  adminEmail: string;
+}
+
+export interface PairingSession {
+  deviceCode: string;
+  userCode: string;
+  hostname: string;
+  platform: string;
+  version: string;
+  createdAt: number;
+  expiresAt: number;
+  status: "pending" | "approved" | "consumed";
+  approvedTenantId?: string;
+  approvedLabel?: string;
+  approvedBy?: string;
+  issuedAgentId?: string;
+}
+
+export interface AgentRecord {
+  agentId: string;
+  tenantId: string;
+  label: string;
+  hostname: string;
+  platform: string;
+  version: string;
+  printers: PrinterInfo[];
+  updateStatus?: AgentUpdateStatus;
+  online: boolean;
+  createdAt: number;
+  lastSeenAt: number;
+  revokedAt?: number;
+  revokeReason?: string;
+  activeRefreshTokenHash: string;
+  usedRefreshTokenHashes: Set<string>;
+}
+
+export interface PrintJobRecord {
+  jobId: string;
+  tenantId: string;
+  agentId: string;
+  printerName: string;
+  copies: number;
+  scaleMode: ScaleMode;
+  sha256: string;
+  status: JobStatusValue;
+  title: string;
+  widthMm: number;
+  heightMm: number;
+  createdBy: string;
+  createdAt: number;
+  updatedAt: number;
+  expiresAt: number;
+  error?: string;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  ts: number;
+  tenantId: string;
+  actor: string;
+  action: string;
+  agentId?: string;
+  jobId?: string;
+  meta?: Record<string, string | number | boolean | undefined>;
+}
+
+export type PublicAgentView = Omit<
+  AgentRecord,
+  "activeRefreshTokenHash" | "usedRefreshTokenHashes"
+>;
+
+export interface IssuedCredentials {
+  agentId: string;
+  tenantId: string;
+  label: string;
+  accessToken: string;
+  accessTokenExpiresAt: number;
+  refreshToken: string;
+}
+
+export type RotateResult =
+  | { ok: true; credentials: IssuedCredentials }
+  | { ok: false; reason: "invalid" | "revoked" | "refresh_reuse"; agentId?: string; tenantId?: string };
+
+export class BrokerStore {
+  private readonly tenantsByToken = new Map<string, TenantRecord>();
+  private readonly tenantsById = new Map<string, TenantRecord>();
+  private readonly pairingByDeviceCode = new Map<string, PairingSession>();
+  private readonly pairingByUserCode = new Map<string, PairingSession>();
+  private readonly agents = new Map<string, AgentRecord>();
+  private readonly agentIdByRefreshHash = new Map<string, string>();
+  private readonly jobs = new Map<string, PrintJobRecord>();
+  private readonly auditLogs: AuditLogEntry[] = [];
+
+  constructor(
+    private readonly jwtSecret: string,
+    private readonly accessTokenTtlSec: number,
+    private readonly pairCodeTtlMs: number
+  ) {
+    this.seedDemoTenants();
+  }
+
+  private seedDemoTenants(): void {
+    const demoTenants: TenantRecord[] = [
+      {
+        tenantId: "tenant-matriz",
+        name: "Alô Chefia — Matriz",
+        demoToken: "demo-admin-matriz",
+        adminEmail: "admin@matriz.alochefia.demo",
+      },
+      {
+        tenantId: "tenant-filial",
+        name: "Alô Chefia — Filial Centro",
+        demoToken: "demo-admin-filial",
+        adminEmail: "admin@filial.alochefia.demo",
+      },
+    ];
+
+    for (const t of demoTenants) {
+      this.tenantsByToken.set(t.demoToken, t);
+      this.tenantsById.set(t.tenantId, t);
+    }
+  }
+
+  listDemoTenants(): TenantRecord[] {
+    return [...this.tenantsById.values()];
+  }
+
+  getTenantByToken(token: string): TenantRecord | null {
+    return this.tenantsByToken.get(token) ?? null;
+  }
+
+  getTenantById(tenantId: string): TenantRecord | null {
+    return this.tenantsById.get(tenantId) ?? null;
+  }
+
+  audit(entry: Omit<AuditLogEntry, "id" | "ts">): AuditLogEntry {
+    const record: AuditLogEntry = {
+      id: crypto.randomUUID(),
+      ts: Date.now(),
+      ...entry,
+    };
+    this.auditLogs.unshift(record);
+    if (this.auditLogs.length > 500) {
+      this.auditLogs.length = 500;
+    }
+    return record;
+  }
+
+  listAuditLogs(tenantId: string, limit = 80): AuditLogEntry[] {
+    return this.auditLogs
+      .filter((entry) => entry.tenantId === tenantId)
+      .slice(0, limit);
+  }
+
+  createPairingSession(input: {
+    hostname: string;
+    platform: string;
+    version: string;
+  }): PairingSession {
+    this.sweepExpiredPairings();
+
+    let userCode = generateUserCode();
+    while (this.pairingByUserCode.has(userCode)) {
+      userCode = generateUserCode();
+    }
+
+    const session: PairingSession = {
+      deviceCode: generateOpaqueToken(32),
+      userCode,
+      hostname: input.hostname,
+      platform: input.platform,
+      version: input.version,
+      createdAt: Date.now(),
+      expiresAt: Date.now() + this.pairCodeTtlMs,
+      status: "pending",
+    };
+
+    this.pairingByDeviceCode.set(session.deviceCode, session);
+    this.pairingByUserCode.set(session.userCode, session);
+    return session;
+  }
+
+  approvePairing(input: {
+    userCode: string;
+    tenantId: string;
+    label: string;
+    actor: string;
+  }): { ok: true; session: PairingSession } | { ok: false; reason: "not_found" | "expired" | "already_used" } {
+    this.sweepExpiredPairings();
+    const normalized = normalizeUserCode(input.userCode);
+    const session = this.pairingByUserCode.get(normalized);
+    if (!session) {
+      return { ok: false, reason: "not_found" };
+    }
+    if (Date.now() > session.expiresAt) {
+      this.deletePairing(session);
+      return { ok: false, reason: "expired" };
+    }
+    if (session.status !== "pending") {
+      return { ok: false, reason: "already_used" };
+    }
+
+    session.status = "approved";
+    session.approvedTenantId = input.tenantId;
+    session.approvedLabel = input.label;
+    session.approvedBy = input.actor;
+
+    this.audit({
+      tenantId: input.tenantId,
+      actor: input.actor,
+      action: "PAIRING_APPROVED",
+      meta: {
+        userCode: session.userCode,
+        hostname: session.hostname,
+        platform: session.platform,
+        label: input.label,
+      },
+    });
+
+    return { ok: true, session };
+  }
+
+  pollPairing(
+    deviceCode: string
+  ):
+    | { status: "pending" }
+    | { status: "expired" }
+    | { status: "approved"; credentials: IssuedCredentials } {
+    this.sweepExpiredPairings();
+    const session = this.pairingByDeviceCode.get(deviceCode);
+    if (!session) {
+      return { status: "expired" };
+    }
+    if (Date.now() > session.expiresAt) {
+      this.deletePairing(session);
+      return { status: "expired" };
+    }
+    if (session.status === "pending") {
+      return { status: "pending" };
+    }
+    if (session.status === "consumed" || !session.approvedTenantId || !session.approvedLabel) {
+      return { status: "expired" };
+    }
+
+    session.status = "consumed";
+    this.deletePairing(session);
+
+    const agentId = crypto.randomUUID();
+    const refreshToken = generateOpaqueToken(32);
+    const refreshHash = sha256Hex(refreshToken);
+
+    const agent: AgentRecord = {
+      agentId,
+      tenantId: session.approvedTenantId,
+      label: session.approvedLabel,
+      hostname: session.hostname,
+      platform: session.platform,
+      version: session.version,
+      printers: [],
+      online: false,
+      createdAt: Date.now(),
+      lastSeenAt: Date.now(),
+      activeRefreshTokenHash: refreshHash,
+      usedRefreshTokenHashes: new Set(),
+    };
+
+    this.agents.set(agentId, agent);
+    this.agentIdByRefreshHash.set(refreshHash, agentId);
+
+    const { token: accessToken, expiresAtMs } = signJwt(
+      { sub: agentId, tid: agent.tenantId, typ: "agent_access" },
+      this.jwtSecret,
+      this.accessTokenTtlSec
+    );
+
+    this.audit({
+      tenantId: agent.tenantId,
+      actor: `agent:${agentId}`,
+      action: "AGENT_PAIRED",
+      agentId,
+      meta: { label: agent.label, hostname: agent.hostname, platform: agent.platform },
+    });
+
+    return {
+      status: "approved",
+      credentials: {
+        agentId,
+        tenantId: agent.tenantId,
+        label: agent.label,
+        accessToken,
+        accessTokenExpiresAt: expiresAtMs,
+        refreshToken,
+      },
+    };
+  }
+
+  rotateRefreshToken(refreshToken: string): RotateResult {
+    const hash = sha256Hex(refreshToken);
+    const agentId = this.agentIdByRefreshHash.get(hash);
+    if (!agentId) {
+      return { ok: false, reason: "invalid" };
+    }
+
+    const agent = this.agents.get(agentId);
+    if (!agent) {
+      return { ok: false, reason: "invalid" };
+    }
+
+    // Reuse detection: if an already-rotated refresh token is presented again,
+    // treat as compromised token theft and immediately revoke the device.
+    if (agent.usedRefreshTokenHashes.has(hash)) {
+      this.revokeAgent(agent.agentId, agent.tenantId, "security:refresh_token_reuse", "refresh_token_reuse");
+      this.audit({
+        tenantId: agent.tenantId,
+        actor: "system:security",
+        action: "SECURITY_REFRESH_REUSE",
+        agentId: agent.agentId,
+        meta: { reason: "Previously rotated refresh token replayed; device revoked." },
+      });
+      return {
+        ok: false,
+        reason: "refresh_reuse",
+        agentId: agent.agentId,
+        tenantId: agent.tenantId,
+      };
+    }
+
+    if (agent.revokedAt) {
+      return {
+        ok: false,
+        reason: "revoked",
+        agentId: agent.agentId,
+        tenantId: agent.tenantId,
+      };
+    }
+
+    if (agent.activeRefreshTokenHash !== hash) {
+      return { ok: false, reason: "invalid" };
+    }
+
+    // Rotate refresh token atomically
+    agent.usedRefreshTokenHashes.add(hash);
+    const newRefreshToken = generateOpaqueToken(32);
+    const newRefreshHash = sha256Hex(newRefreshToken);
+    agent.activeRefreshTokenHash = newRefreshHash;
+    this.agentIdByRefreshHash.set(newRefreshHash, agent.agentId);
+
+    const { token: accessToken, expiresAtMs } = signJwt(
+      { sub: agent.agentId, tid: agent.tenantId, typ: "agent_access" },
+      this.jwtSecret,
+      this.accessTokenTtlSec
+    );
+
+    this.audit({
+      tenantId: agent.tenantId,
+      actor: `agent:${agent.agentId}`,
+      action: "TOKEN_ROTATED",
+      agentId: agent.agentId,
+    });
+
+    return {
+      ok: true,
+      credentials: {
+        agentId: agent.agentId,
+        tenantId: agent.tenantId,
+        label: agent.label,
+        accessToken,
+        accessTokenExpiresAt: expiresAtMs,
+        refreshToken: newRefreshToken,
+      },
+    };
+  }
+
+  getAgent(agentId: string): AgentRecord | null {
+    return this.agents.get(agentId) ?? null;
+  }
+
+  listAgentsForTenant(tenantId: string): PublicAgentView[] {
+    return [...this.agents.values()]
+      .filter((a) => a.tenantId === tenantId)
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .map((a) => this.toPublicAgent(a));
+  }
+
+  toPublicAgent(agent: AgentRecord): PublicAgentView {
+    const {
+      activeRefreshTokenHash: _active,
+      usedRefreshTokenHashes: _used,
+      ...pub
+    } = agent;
+    return pub;
+  }
+
+  setAgentOnline(agentId: string, online: boolean): void {
+    const agent = this.agents.get(agentId);
+    if (!agent) return;
+    agent.online = online;
+    agent.lastSeenAt = Date.now();
+  }
+
+  touchAgent(agentId: string): void {
+    const agent = this.agents.get(agentId);
+    if (!agent) return;
+    agent.lastSeenAt = Date.now();
+  }
+
+  updateAgentHello(
+    agentId: string,
+    info: {
+      version: string;
+      hostname: string;
+      platform: string;
+      printers: PrinterInfo[];
+      updateStatus?: AgentUpdateStatus;
+    }
+  ): void {
+    const agent = this.agents.get(agentId);
+    if (!agent) return;
+    agent.version = info.version;
+    agent.hostname = info.hostname;
+    agent.platform = info.platform;
+    agent.printers = info.printers;
+    if (info.updateStatus) {
+      agent.updateStatus = info.updateStatus;
+    }
+    agent.lastSeenAt = Date.now();
+    agent.online = true;
+  }
+
+  updateAgentUpdateStatus(agentId: string, updateStatus: AgentUpdateStatus): void {
+    const agent = this.agents.get(agentId);
+    if (!agent) return;
+    agent.updateStatus = updateStatus;
+    agent.lastSeenAt = Date.now();
+  }
+
+  updateAgentPrinters(agentId: string, printers: PrinterInfo[]): void {
+    const agent = this.agents.get(agentId);
+    if (!agent) return;
+    agent.printers = printers;
+    agent.lastSeenAt = Date.now();
+  }
+
+  revokeAgent(
+    agentId: string,
+    tenantId: string,
+    actor: string,
+    reason = "revoked_by_admin"
+  ): AgentRecord | null {
+    const agent = this.agents.get(agentId);
+    if (!agent || agent.tenantId !== tenantId) {
+      return null;
+    }
+    if (!agent.revokedAt) {
+      agent.revokedAt = Date.now();
+      agent.revokeReason = reason;
+      agent.online = false;
+      this.audit({
+        tenantId,
+        actor,
+        action: "AGENT_REVOKED",
+        agentId,
+        meta: { reason },
+      });
+    }
+    return agent;
+  }
+
+  createJob(job: PrintJobRecord): PrintJobRecord {
+    this.jobs.set(job.jobId, job);
+    return job;
+  }
+
+  getJob(jobId: string): PrintJobRecord | null {
+    return this.jobs.get(jobId) ?? null;
+  }
+
+  updateJobStatus(
+    jobId: string,
+    status: JobStatusValue,
+    error?: string
+  ): PrintJobRecord | null {
+    const job = this.jobs.get(jobId);
+    if (!job) return null;
+    job.status = status;
+    job.updatedAt = Date.now();
+    if (error !== undefined) {
+      job.error = error;
+    }
+    return job;
+  }
+
+  listJobsForTenant(tenantId: string, limit = 50): PrintJobRecord[] {
+    return [...this.jobs.values()]
+      .filter((j) => j.tenantId === tenantId)
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, limit);
+  }
+
+  private deletePairing(session: PairingSession): void {
+    this.pairingByDeviceCode.delete(session.deviceCode);
+    this.pairingByUserCode.delete(session.userCode);
+  }
+
+  private sweepExpiredPairings(): void {
+    const now = Date.now();
+    for (const session of this.pairingByDeviceCode.values()) {
+      if (now > session.expiresAt) {
+        this.deletePairing(session);
+      }
+    }
+  }
+}

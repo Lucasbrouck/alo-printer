@@ -1,0 +1,542 @@
+const state = {
+  tenants: [],
+  activeToken: "",
+  agents: [],
+  pollTimer: null,
+};
+
+const els = {
+  tenantSelect: document.getElementById("tenantSelect"),
+  toast: document.getElementById("toast"),
+  pairForm: document.getElementById("pairForm"),
+  userCode: document.getElementById("userCode"),
+  agentLabel: document.getElementById("agentLabel"),
+  printForm: document.getElementById("printForm"),
+  printAgent: document.getElementById("printAgent"),
+  printPrinter: document.getElementById("printPrinter"),
+  sizePreset: document.getElementById("sizePreset"),
+  copies: document.getElementById("copies"),
+  scaleMode: document.getElementById("scaleMode"),
+  labelTitle: document.getElementById("labelTitle"),
+  labelSubtitle: document.getElementById("labelSubtitle"),
+  labelSku: document.getElementById("labelSku"),
+  labelBatch: document.getElementById("labelBatch"),
+  labelExpiry: document.getElementById("labelExpiry"),
+  calibrationBtn: document.getElementById("calibrationBtn"),
+  previewPdfBtn: document.getElementById("previewPdfBtn"),
+  releaseVersionPill: document.getElementById("releaseVersionPill"),
+  detectedOsText: document.getElementById("detectedOsText"),
+  primaryDownloadBtn: document.getElementById("primaryDownloadBtn"),
+  primaryDownloadMeta: document.getElementById("primaryDownloadMeta"),
+  mobileNotice: document.getElementById("mobileNotice"),
+  otherPlatformsGrid: document.getElementById("otherPlatformsGrid"),
+  agentCount: document.getElementById("agentCount"),
+  agentsContainer: document.getElementById("agentsContainer"),
+  jobsBody: document.getElementById("jobsBody"),
+  auditList: document.getElementById("auditList"),
+};
+
+let toastTimer = null;
+function showToast(message, type = "info") {
+  els.toast.textContent = message;
+  els.toast.className = `toast ${type}`;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    els.toast.classList.add("hidden");
+  }, 4200);
+}
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+async function apiFetch(path, options = {}) {
+  const headers = {
+    "Content-Type": "application/json",
+    ...(options.headers || {}),
+  };
+  if (state.activeToken) {
+    headers["X-Demo-Tenant-Token"] = state.activeToken;
+  }
+  const res = await fetch(path, { ...options, headers });
+  return res;
+}
+
+function readLabelPayload() {
+  const [w, h] = els.sizePreset.value.split("x").map(Number);
+  return {
+    title: els.labelTitle.value.trim(),
+    subtitle: els.labelSubtitle.value.trim() || undefined,
+    sku: els.labelSku.value.trim() || undefined,
+    batch: els.labelBatch.value.trim() || undefined,
+    expiry: els.labelExpiry.value.trim() || undefined,
+    widthMm: w,
+    heightMm: h,
+  };
+}
+
+function syncPrintSelectors(agents) {
+  const prevAgent = els.printAgent.value;
+  const activeAgents = agents.filter((a) => !a.revokedAt);
+
+  if (activeAgents.length === 0) {
+    els.printAgent.innerHTML = `<option value="">Nenhum agente ativo</option>`;
+    els.printPrinter.innerHTML = `<option value="">Use o fallback PDF</option>`;
+    return;
+  }
+
+  els.printAgent.innerHTML = activeAgents
+    .map(
+      (a) =>
+        `<option value="${escapeHtml(a.agentId)}">${escapeHtml(a.label)} (${a.online ? "Online" : "Offline"})</option>`
+    )
+    .join("");
+
+  if (activeAgents.some((a) => a.agentId === prevAgent)) {
+    els.printAgent.value = prevAgent;
+  }
+  syncPrinterDropdown();
+}
+
+function syncPrinterDropdown() {
+  const prevPrinter = els.printPrinter.value;
+  const agent = state.agents.find((a) => a.agentId === els.printAgent.value);
+  if (!agent || !agent.printers || agent.printers.length === 0) {
+    els.printPrinter.innerHTML = `<option value="">Sem impressoras reportadas</option>`;
+    return;
+  }
+
+  els.printPrinter.innerHTML = agent.printers
+    .map((p) => `<option value="${escapeHtml(p.name)}">${escapeHtml(p.name)}</option>`)
+    .join("");
+
+  if (agent.printers.some((p) => p.name === prevPrinter)) {
+    els.printPrinter.value = prevPrinter;
+  }
+}
+
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "—";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+async function detectClientOsAndArch() {
+  let os = "";
+  let arch = "";
+  const ua = navigator.userAgent || "";
+
+  if (navigator.userAgentData && navigator.userAgentData.getHighEntropyValues) {
+    try {
+      const hints = await navigator.userAgentData.getHighEntropyValues([
+        "platform",
+        "architecture",
+        "bitness",
+      ]);
+      os = hints.platform || "";
+      arch = hints.architecture || "";
+    } catch {
+      // Ignore permission/browser restriction
+    }
+  }
+
+  if (!os) {
+    if (/android/i.test(ua)) os = "android";
+    else if (/iphone|ipad|ipod/i.test(ua)) os = "ios";
+    else if (/win/i.test(ua)) os = "windows";
+    else if (/mac/i.test(ua)) os = "macos";
+    else if (/linux/i.test(ua)) os = "linux";
+  }
+
+  // Heuristic for Apple Silicon vs Intel on Safari/Firefox
+  if (os.toLowerCase().includes("mac") && !arch) {
+    try {
+      const canvas = document.createElement("canvas");
+      const gl = canvas.getContext("webgl");
+      const debugInfo = gl && gl.getExtension("WEBGL_debug_renderer_info");
+      if (debugInfo) {
+        const renderer = String(gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL) || "");
+        if (/apple/i.test(renderer) && !/intel/i.test(renderer)) {
+          arch = "arm64";
+        } else if (/intel/i.test(renderer)) {
+          arch = "x64";
+        }
+      }
+    } catch {
+      // Ignore WebGL unavailability
+    }
+  }
+
+  return { os, arch };
+}
+
+async function loadLatestRelease() {
+  try {
+    const { os, arch } = await detectClientOsAndArch();
+    const params = new URLSearchParams();
+    if (os) params.set("os", os);
+    if (arch) params.set("arch", arch);
+
+    const res = await fetch(`/api/releases/latest?${params.toString()}`);
+    if (!res.ok) return;
+    const data = await res.json();
+
+    els.releaseVersionPill.textContent = `v${data.version} · ${data.source === "github" ? "GitHub Release" : "Demo assinada"}`;
+    const rec = data.recommended;
+    if (rec) {
+      els.detectedOsText.textContent = `${rec.detectedOsLabel} — ${rec.reason}`;
+      if (rec.isMobile) {
+        els.mobileNotice.classList.remove("hidden");
+      } else {
+        els.mobileNotice.classList.add("hidden");
+      }
+      if (rec.artifact) {
+        els.primaryDownloadBtn.href = rec.downloadUrl;
+        els.primaryDownloadBtn.textContent = `Baixar para ${rec.artifact.label} — v${data.version}`;
+        els.primaryDownloadMeta.textContent = `${rec.artifact.filename} · ${formatBytes(rec.artifact.size)} · Ed25519 verificado`;
+      }
+    }
+
+    const artifacts = data.artifacts || [];
+    els.otherPlatformsGrid.innerHTML = artifacts
+      .map(
+        (art) => `
+          <div class="platform-item">
+            <strong>${escapeHtml(art.label)}</strong>
+            <span class="audit-meta">${escapeHtml(art.filename)} · ${formatBytes(art.size)}</span>
+            <div class="platform-actions">
+              <a class="btn ghost mini" href="${escapeHtml(art.downloadUrl)}">Baixar (.${escapeHtml(art.installerType)})</a>
+              <button type="button" class="btn ghost mini" data-copy-sha="${escapeHtml(art.sha256)}">Copiar SHA-256</button>
+            </div>
+          </div>
+        `
+      )
+      .join("");
+
+    for (const btn of els.otherPlatformsGrid.querySelectorAll("[data-copy-sha]")) {
+      btn.addEventListener("click", async () => {
+        const sha = btn.getAttribute("data-copy-sha");
+        try {
+          await navigator.clipboard.writeText(sha);
+          showToast("SHA-256 copiado para a área de transferência.", "success");
+        } catch {
+          showToast(`SHA-256: ${sha.slice(0, 16)}…`, "info");
+        }
+      });
+    }
+  } catch {
+    els.releaseVersionPill.textContent = "release indisponível";
+  }
+}
+
+function renderUpdateBadge(updateStatus) {
+  if (!updateStatus) return "";
+  if (updateStatus.state === "staged_for_restart") {
+    return `<span class="badge staged_for_restart">v${escapeHtml(updateStatus.stagedVersion)} pronta — aplica ao reiniciar</span>`;
+  }
+  if (updateStatus.state === "checking") {
+    return `<span class="badge checking">Verificando atualização...</span>`;
+  }
+  if (updateStatus.state === "error") {
+    return `<span class="badge error" title="${escapeHtml(updateStatus.error || "")}">Erro no update</span>`;
+  }
+  return `<span class="badge up_to_date">Atualizado</span>`;
+}
+
+function renderAgents(agents) {
+  els.agentCount.textContent = `${agents.length} dispositivo${agents.length === 1 ? "" : "s"}`;
+
+  if (agents.length === 0) {
+    els.agentsContainer.innerHTML = `<p class="empty">Nenhum computador pareado neste tenant ainda.</p>`;
+    return;
+  }
+
+  els.agentsContainer.innerHTML = agents
+    .map((a) => {
+      const badgeClass = a.revokedAt ? "revoked" : a.online ? "online" : "offline";
+      const badgeText = a.revokedAt ? "Revogado" : a.online ? "Online" : "Offline";
+      const printers = (a.printers || [])
+        .map((p) => `<span class="printer-tag">${escapeHtml(p.name)}</span>`)
+        .join("");
+
+      return `
+        <div class="agent-card">
+          <div class="agent-top">
+            <strong>${escapeHtml(a.label)}</strong>
+            <span class="badge ${badgeClass}">${badgeText}</span>
+          </div>
+          <div class="muted" style="margin:0;font-size:0.76rem">
+            ${escapeHtml(a.hostname)} · ${escapeHtml(a.platform)} · v${escapeHtml(a.version)}
+          </div>
+          <div>${renderUpdateBadge(a.updateStatus)}</div>
+          <div class="printer-tags">${printers || `<span class="empty">Aguardando lista...</span>`}</div>
+          ${
+            a.revokedAt
+              ? `<div class="audit-meta">Motivo: ${escapeHtml(a.revokeReason || "revoked")}</div>`
+              : `<div class="agent-actions">
+                  <button class="btn ghost mini" data-check-update-id="${escapeHtml(a.agentId)}">Checar Atualização</button>
+                  <button class="btn ghost mini" data-restart-id="${escapeHtml(a.agentId)}">Reiniciar Agente</button>
+                  <button class="btn danger" data-revoke-id="${escapeHtml(a.agentId)}">Revogar (Kill-Switch)</button>
+                </div>`
+          }
+        </div>
+      `;
+    })
+    .join("");
+
+  for (const btn of els.agentsContainer.querySelectorAll("[data-check-update-id]")) {
+    btn.addEventListener("click", async () => {
+      const agentId = btn.getAttribute("data-check-update-id");
+      const res = await apiFetch(`/api/agents/${agentId}/check-update`, { method: "POST" });
+      if (res.ok) {
+        showToast("Solicitação de checagem de atualização enviada ao agente.", "success");
+        await refreshDashboard();
+      } else {
+        const err = await res.json().catch(() => ({}));
+        showToast(err.error || "Erro ao checar atualização.", "error");
+      }
+    });
+  }
+
+  for (const btn of els.agentsContainer.querySelectorAll("[data-restart-id]")) {
+    btn.addEventListener("click", async () => {
+      const agentId = btn.getAttribute("data-restart-id");
+      const res = await apiFetch(`/api/agents/${agentId}/restart`, {
+        method: "POST",
+        body: JSON.stringify({ reason: "admin_support_restart" }),
+      });
+      if (res.ok) {
+        showToast("Comando de reinício gracioso enviado ao agente.", "success");
+        await refreshDashboard();
+      } else {
+        const err = await res.json().catch(() => ({}));
+        showToast(err.error || "Erro ao reiniciar agente.", "error");
+      }
+    });
+  }
+
+  for (const btn of els.agentsContainer.querySelectorAll("[data-revoke-id]")) {
+    btn.addEventListener("click", async () => {
+      const agentId = btn.getAttribute("data-revoke-id");
+      const res = await apiFetch(`/api/agents/${agentId}/revoke`, {
+        method: "POST",
+        body: JSON.stringify({ reason: "revoked_via_console" }),
+      });
+      if (res.ok) {
+        showToast("Dispositivo revogado imediatamente.", "success");
+        await refreshDashboard();
+      } else {
+        const err = await res.json().catch(() => ({}));
+        showToast(err.error || "Erro ao revogar.", "error");
+      }
+    });
+  }
+}
+
+function renderJobs(jobs) {
+  if (jobs.length === 0) {
+    els.jobsBody.innerHTML = `<tr><td colspan="4" class="empty">Nenhuma impressão enviada ainda.</td></tr>`;
+    return;
+  }
+
+  els.jobsBody.innerHTML = jobs
+    .map(
+      (j) => `
+      <tr>
+        <td><code>#${escapeHtml(j.jobId.slice(0, 8))}</code><br><span class="audit-meta">${j.copies}x · ${j.widthMm}×${j.heightMm}mm</span></td>
+        <td><strong>${escapeHtml(j.title)}</strong><br><span class="audit-meta">${escapeHtml(j.printerName)}</span></td>
+        <td><code>${escapeHtml(j.sha256.slice(0, 10))}…</code></td>
+        <td>
+          <span class="badge ${escapeHtml(j.status)}">${escapeHtml(j.status)}</span>
+          ${j.error ? `<div class="audit-meta" style="color:#fca5a5">${escapeHtml(j.error)}</div>` : ""}
+        </td>
+      </tr>
+    `
+    )
+    .join("");
+}
+
+function renderAudit(logs) {
+  if (logs.length === 0) {
+    els.auditList.innerHTML = `<p class="empty">Sem eventos registrados.</p>`;
+    return;
+  }
+
+  els.auditList.innerHTML = logs
+    .map((l) => {
+      const isSec = l.action.startsWith("SECURITY_") || l.action === "AGENT_REVOKED";
+      const time = new Date(l.ts).toLocaleTimeString("pt-BR");
+      const metaStr = l.meta
+        ? Object.entries(l.meta)
+            .filter(([, v]) => v !== undefined)
+            .map(([k, v]) => `${k}=${v}`)
+            .join(" · ")
+        : "";
+      return `
+        <div class="audit-item ${isSec ? "security" : ""}">
+          <strong>${escapeHtml(l.action)}</strong> <span class="audit-meta">(${time})</span>
+          <div class="audit-meta">${escapeHtml(l.actor)}${metaStr ? " · " + escapeHtml(metaStr) : ""}</div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+async function refreshDashboard() {
+  if (!state.activeToken) return;
+  try {
+    const [agentsRes, jobsRes, logsRes] = await Promise.all([
+      apiFetch("/api/agents"),
+      apiFetch("/api/print-jobs"),
+      apiFetch("/api/audit-logs"),
+    ]);
+    if (agentsRes.ok) {
+      const data = await agentsRes.json();
+      state.agents = data.agents || [];
+      renderAgents(state.agents);
+      syncPrintSelectors(state.agents);
+    }
+    if (jobsRes.ok) {
+      const data = await jobsRes.json();
+      renderJobs(data.jobs || []);
+    }
+    if (logsRes.ok) {
+      const data = await logsRes.json();
+      renderAudit(data.logs || []);
+    }
+  } catch {
+    // Transient network error during polling
+  }
+}
+
+async function init() {
+  const res = await fetch("/api/demo/tenants");
+  const data = await res.json();
+  state.tenants = data.tenants || [];
+
+  els.tenantSelect.innerHTML = state.tenants
+    .map((t) => `<option value="${escapeHtml(t.demoToken)}">${escapeHtml(t.name)}</option>`)
+    .join("");
+
+  state.activeToken = state.tenants[0]?.demoToken || "";
+
+  els.tenantSelect.addEventListener("change", () => {
+    state.activeToken = els.tenantSelect.value;
+    showToast(`Tenant alternado para ${els.tenantSelect.selectedOptions[0].textContent}`);
+    refreshDashboard();
+  });
+
+  els.printAgent.addEventListener("change", syncPrinterDropdown);
+
+  els.pairForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const res = await apiFetch("/api/agents/pair/approve", {
+      method: "POST",
+      body: JSON.stringify({
+        userCode: els.userCode.value.trim(),
+        label: els.agentLabel.value.trim(),
+      }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (res.ok) {
+      showToast(`Pareamento aprovado: ${body.label} (${body.hostname})`, "success");
+      els.userCode.value = "";
+      els.agentLabel.value = "";
+      await refreshDashboard();
+    } else {
+      showToast(body.error || "Não foi possível aprovar o código.", "error");
+    }
+  });
+
+  els.printForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!els.printAgent.value || !els.printPrinter.value) {
+      showToast("Selecione um agente e uma impressora válidos (ou use Baixar PDF).", "error");
+      return;
+    }
+
+    const res = await apiFetch("/api/print-jobs", {
+      method: "POST",
+      body: JSON.stringify({
+        agentId: els.printAgent.value,
+        printerName: els.printPrinter.value,
+        copies: Number(els.copies.value || 1),
+        scaleMode: els.scaleMode.value,
+        label: readLabelPayload(),
+      }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (res.ok) {
+      showToast(
+        body.agentOnline
+          ? `Job #${body.job.jobId.slice(0, 8)} enviado para ${body.job.printerName}!`
+          : "Job enfileirado (agente offline).",
+        body.agentOnline ? "success" : "info"
+      );
+      await refreshDashboard();
+    } else {
+      showToast(body.error || "Falha ao criar job de impressão.", "error");
+    }
+  });
+
+  els.calibrationBtn.addEventListener("click", async () => {
+    if (!els.printAgent.value || !els.printPrinter.value) {
+      showToast("Selecione um agente e uma impressora para imprimir o teste.", "error");
+      return;
+    }
+    const [w, h] = els.sizePreset.value.split("x").map(Number);
+    const res = await apiFetch("/api/print-jobs", {
+      method: "POST",
+      body: JSON.stringify({
+        agentId: els.printAgent.value,
+        printerName: els.printPrinter.value,
+        copies: 1,
+        scaleMode: "noscale",
+        label: {
+          title: `TESTE ALINHAMENTO ${w}x${h}mm`,
+          subtitle: "Confira se as bordas cabem na etiqueta",
+          sku: `CAL-${w}X${h}`,
+          batch: "CALIBRACAO",
+          widthMm: w,
+          heightMm: h,
+        },
+      }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (res.ok) {
+      showToast(`Etiqueta de alinhamento enviada (#${body.job.jobId.slice(0, 8)}).`, "success");
+      await refreshDashboard();
+    } else {
+      showToast(body.error || "Falha ao enviar etiqueta de teste.", "error");
+    }
+  });
+
+  els.previewPdfBtn.addEventListener("click", async () => {
+    const res = await apiFetch("/api/print-jobs/preview-pdf", {
+      method: "POST",
+      body: JSON.stringify({ label: readLabelPayload() }),
+    });
+    if (!res.ok) {
+      showToast("Erro ao gerar PDF fallback.", "error");
+      return;
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "etiqueta-alo-printer.pdf";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    showToast("PDF gerado no tamanho exato (fallback).", "success");
+  });
+
+  await Promise.all([loadLatestRelease(), refreshDashboard()]);
+  state.pollTimer = setInterval(refreshDashboard, 2000);
+}
+
+init();
