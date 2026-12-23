@@ -834,10 +834,16 @@ describe("Alô Printer — E2E Functional & Security Suite", () => {
       const sha = crypto.createHash("sha256").update(raw).digest("hex");
       assert.equal(sha, dispatched.sha256);
 
-      // ESC @ init (1B 40), GS v 0 raster (1D 76 30), and GS FF gap feed (1D 0C)
+      // ESC @ init (1B 40), banded GS v 0 raster (1D 76 30 00), and GS FF gap feed (1D 0C)
       assert.equal(raw[0], 0x1b);
       assert.equal(raw[1], 0x40);
-      assert.ok(raw.includes(Buffer.from([0x1d, 0x76, 0x30, 0x00])));
+      const bandMarker = Buffer.from([0x1d, 0x76, 0x30, 0x00]);
+      const firstBandIdx = raw.indexOf(bandMarker);
+      assert.ok(firstBandIdx >= 0);
+      assert.ok(
+        raw.indexOf(bandMarker, firstBandIdx + bandMarker.length) > firstBandIdx,
+        "Expected ESC/POS raster payload to be split into multiple horizontal bands"
+      );
       assert.equal(raw[raw.length - 2], 0x1d);
       assert.equal(raw[raw.length - 1], 0x0c);
 
@@ -933,6 +939,9 @@ describe("Alô Printer — E2E Functional & Security Suite", () => {
       const tsplHead = tsplBlob.subarray(0, 120).toString("ascii");
       assert.ok(tsplHead.includes("SIZE 60 mm, 40 mm"));
       assert.ok(tsplHead.includes("GAP 2 mm, 0 mm"));
+      assert.ok(tsplHead.includes("SPEED 2"));
+      assert.ok(tsplHead.includes("DENSITY 10"));
+      assert.ok(tsplHead.includes("SET TEAR ON"));
       assert.ok(tsplHead.includes("BITMAP 0,0,60,320,0,"));
       assert.ok(tsplBlob.subarray(tsplBlob.length - 20).toString("ascii").includes("PRINT 2,1"));
 

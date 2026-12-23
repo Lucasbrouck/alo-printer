@@ -688,6 +688,19 @@ static void processPendingJob() {
     return;
   }
 
+  if (job.format == "pdf" || (rawLen >= 5 && memcmp(rawBuf, "%PDF-", 5) == 0)) {
+    free(rawBuf);
+    Serial.println("[JOB] Rejeitado: payload PDF nao suportado no ESP32.");
+    sendJobStatus(job.jobId, "failed", "Formato PDF nao suportado no ESP32 (use ESC/POS ou TSPL)");
+    if (uiPtr) {
+      uiPtr->view = UiView::ERROR;
+      uiPtr->errorText = "PDF nao suportado";
+      uiPtr->statusLine = "Use ESC/POS ou TSPL no Broker";
+      displayUiUpdate(*uiPtr, true);
+    }
+    return;
+  }
+
   if (uiPtr) {
     uiPtr->activeJobBytes = rawLen;
     displayUiUpdate(*uiPtr, true);

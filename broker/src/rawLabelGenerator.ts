@@ -419,12 +419,10 @@ export function generateLabelEscPos(
 
   const xL = bmp.widthBytes & 0xff;
   const xH = (bmp.widthBytes >> 8) & 0xff;
-  const yL = bmp.heightPx & 0xff;
-  const yH = (bmp.heightPx >> 8) & 0xff;
+  const BAND_ROWS = 24;
 
   const initCmd = Buffer.from([0x1b, 0x40]); // ESC @
   const alignLeft = Buffer.from([0x1b, 0x61, 0x00]); // ESC a 0
-  const rasterHeader = Buffer.from([0x1d, 0x76, 0x30, 0x00, xL, xH, yL, yH]); // GS v 0
   const endOfLabel =
     mode === "continuous"
       ? Buffer.from([0x1b, 0x64, 0x03, 0x1d, 0x56, 0x42, 0x00]) // ESC d 3 + GS V 66 0 (partial cut)
@@ -432,7 +430,17 @@ export function generateLabelEscPos(
 
   const parts: Buffer[] = [initCmd];
   for (let i = 0; i < copies; i++) {
-    parts.push(alignLeft, rasterHeader, bmp.data, endOfLabel);
+    parts.push(alignLeft);
+    for (let y = 0; y < bmp.heightPx; y += BAND_ROWS) {
+      const rows = Math.min(BAND_ROWS, bmp.heightPx - y);
+      const yL = rows & 0xff;
+      const yH = (rows >> 8) & 0xff;
+      const rasterHeader = Buffer.from([0x1d, 0x76, 0x30, 0x00, xL, xH, yL, yH]);
+      const start = y * bmp.widthBytes;
+      const end = (y + rows) * bmp.widthBytes;
+      parts.push(rasterHeader, bmp.data.subarray(start, end));
+    }
+    parts.push(endOfLabel);
   }
   return Buffer.concat(parts);
 }
@@ -457,7 +465,10 @@ export function generateLabelTspl(
     [
       `SIZE ${Math.round(label.widthMm)} mm, ${Math.round(label.heightMm)} mm`,
       `GAP 2 mm, 0 mm`,
+      `SPEED 2`,
+      `DENSITY 10`,
       `DIRECTION 1`,
+      `SET TEAR ON`,
       `CLS`,
       `BITMAP 0,0,${bmp.widthBytes},${bmp.heightPx},0,`,
     ].join("\r\n"),

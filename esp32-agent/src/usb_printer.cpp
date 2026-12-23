@@ -415,19 +415,29 @@ bool usbPrinterWrite(const uint8_t* data, size_t len, uint32_t timeoutMs) {
 
     sent += (lastXferActualBytes > 0) ? static_cast<size_t>(lastXferActualBytes) : chunk;
     usb_host_transfer_free(xfer);
+    if (sent < len) {
+      vTaskDelay(pdMS_TO_TICKS(4));
+    }
   }
 
   xSemaphoreGive(writeMutex);
   return allOk;
 }
 
-bool usbPrinterPrintSelfTest(const String& ipAddr, const String& formatMode, bool brokerOnline) {
+bool usbPrinterPrintSelfTest(
+    const String& ipAddr,
+    const String& formatMode,
+    bool brokerOnline,
+    const String& escposMode) {
   if (!usbPrinterIsConnected()) return false;
 
   String body;
   if (formatMode == "tspl") {
     body = "SIZE 60 mm, 40 mm\r\n";
     body += "GAP 2 mm, 0 mm\r\n";
+    body += "SPEED 2\r\n";
+    body += "DENSITY 10\r\n";
+    body += "SET TEAR ON\r\n";
     body += "DIRECTION 1\r\n";
     body += "CLS\r\n";
     body += "BOX 12,12,468,308,3\r\n";
@@ -438,21 +448,22 @@ bool usbPrinterPrintSelfTest(const String& ipAddr, const String& formatMode, boo
     body += "TEXT 28,188,\"2\",0,1,1,\"FW: " ALO_FW_VERSION "\"\r\n";
     body += "PRINT 1,1\r\n";
   } else {
-    // ESC/POS plain text self-test + gap/feed
+    // Compact ESC/POS self-test that fits 50x30mm / 60x40mm labels cleanly
     body = "\x1B@";           // ESC @ init
     body += "\x1B\x61\x01";  // center
     body += "\x1B\x45\x01";  // bold on
     body += "ALO PRINTER ESP32-S3\n";
     body += "\x1B\x45\x00";  // bold off
-    body += "--------------------------------\n";
-    body += "Teste USB ESC/POS OK!\n";
+    body += "Teste USB OK | FW " ALO_FW_VERSION "\n";
     body += "IP: " + ipAddr + "\n";
     body += "Broker: " + String(brokerOnline ? "ONLINE" : "OFFLINE") + "\n";
     body += "USB: " + usbPrinterGetName() + "\n";
-    body += "FW: " ALO_FW_VERSION "\n";
-    body += "--------------------------------\n";
-    body += "\x1D\x0C";      // GS FF (advance gap on label printers)
-    body += "\x1B\x64\x03";  // ESC d 3 (fallback feed on receipt printers)
+    body += "------------------------\n";
+    if (escposMode == "continuous") {
+      body += "\x1B\x64\x03"; // ESC d 3 (feed on continuous receipt roll)
+    } else {
+      body += "\x1D\x0C";     // GS FF (single gap advance, no double feed)
+    }
   }
 
   return usbPrinterWrite(reinterpret_cast<const uint8_t*>(body.c_str()), body.length());

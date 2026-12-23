@@ -56,7 +56,8 @@ static void triggerSelfTest() {
   bool ok = usbPrinterPrintSelfTest(
       uiState.wifiIp.length() ? uiState.wifiIp : "Sem Wi-Fi",
       agentCfg.preferredFormat,
-      brokerClientIsOnline());
+      brokerClientIsOnline(),
+      agentCfg.escposMode);
   if (ok) {
     uiState.printedCount++;
     displayUiUpdate(uiState, true);
