@@ -163,6 +163,7 @@ export class WsGateway {
             platform: msg.platform,
             printers: msg.printers,
             defaultLabelPrinter: msg.defaultLabelPrinter,
+            supportedFormats: msg.supportedFormats,
             updateStatus: msg.updateStatus,
           });
           break;

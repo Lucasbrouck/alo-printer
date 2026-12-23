@@ -10,6 +10,7 @@ import {
   PlatformKeySchema,
   TokenRefreshRequestSchema,
   type BrokerPrintJobMessage,
+  type PrintFormat,
 } from "@alo-printer/shared";
 import { loadBrokerConfig, type BrokerConfig } from "./config.js";
 import {
@@ -19,6 +20,7 @@ import {
 } from "./crypto.js";
 import { InMemoryEventBus, type EventBus } from "./eventBus.js";
 import { generateLabelPdf } from "./labelGenerator.js";
+import { generateLabelEscPos, generateLabelTspl } from "./rawLabelGenerator.js";
 import { LocalEncryptedObjectStore, type ObjectStore } from "./objectStore.js";
 import { SlidingWindowRateLimiter } from "./rateLimit.js";
 import { ReleaseService, ReleaseUnavailableError } from "./releases.js";
@@ -405,7 +407,7 @@ export function createBrokerServer(
       return;
     }
 
-    const { agentId, printerName, copies, scaleMode, label } = parsed.data;
+    const { agentId, printerName, copies, scaleMode, format, escposMode, label } = parsed.data;
     const tenant = req.tenant!;
     const agent = store.getAgent(agentId);
 
@@ -460,16 +462,36 @@ export function createBrokerServer(
     }
 
     const jobId = crypto.randomUUID();
-    const pdfBuffer = await generateLabelPdf(label, {
-      tenantName: tenant.name,
-      jobRef: jobId,
-    });
+    const effectiveFormat: PrintFormat =
+      format ??
+      (agent.supportedFormats?.length && !agent.supportedFormats.includes("pdf")
+        ? agent.supportedFormats[0]!
+        : "pdf");
+
+    const payloadBuffer =
+      effectiveFormat === "escpos"
+        ? generateLabelEscPos(label, {
+            tenantName: tenant.name,
+            jobRef: jobId,
+            copies,
+            mode: escposMode ?? "gap",
+          })
+        : effectiveFormat === "tspl"
+          ? generateLabelTspl(label, {
+              tenantName: tenant.name,
+              jobRef: jobId,
+              copies,
+            })
+          : await generateLabelPdf(label, {
+              tenantName: tenant.name,
+              jobRef: jobId,
+            });
 
     const { sha256 } = await objectStore.put({
       jobId,
       tenantId: tenant.tenantId,
       agentId,
-      data: pdfBuffer,
+      data: payloadBuffer,
       ttlMs: config.blobTtlMs,
     });
 
@@ -484,6 +506,7 @@ export function createBrokerServer(
       printerName: effectivePrinterName,
       copies,
       scaleMode,
+      format: effectiveFormat,
       sha256,
       status: online ? "dispatched" : "queued",
       title: label.title,
@@ -504,6 +527,7 @@ export function createBrokerServer(
       meta: {
         printerName: effectivePrinterName,
         copies,
+        format: effectiveFormat,
         size: `${label.widthMm}x${label.heightMm}mm`,
       },
     });
@@ -522,6 +546,7 @@ export function createBrokerServer(
         sha256,
         copies,
         scaleMode,
+        format: effectiveFormat,
         expiresAt: jobExpiresAt,
       };
       await wsGateway.publishJob(agentId, msg);
@@ -616,7 +641,11 @@ export function createBrokerServer(
       return;
     }
 
-    res.setHeader("Content-Type", "application/pdf");
+    const contentType =
+      job.format === "escpos" || job.format === "tspl"
+        ? "application/octet-stream"
+        : "application/pdf";
+    res.setHeader("Content-Type", contentType);
     res.setHeader("X-Content-SHA256", consumed.sha256);
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Content-Length", String(consumed.data.length));

@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import type {
   AgentUpdateStatus,
   JobStatusValue,
+  PrintFormat,
   PrinterInfo,
   ScaleMode,
 } from "@alo-printer/shared";
@@ -44,6 +45,7 @@ export interface AgentRecord {
   version: string;
   printers: PrinterInfo[];
   defaultLabelPrinter?: string | null;
+  supportedFormats?: PrintFormat[];
   updateStatus?: AgentUpdateStatus;
   online: boolean;
   createdAt: number;
@@ -61,6 +63,7 @@ export interface PrintJobRecord {
   printerName: string;
   copies: number;
   scaleMode: ScaleMode;
+  format?: PrintFormat;
   sha256: string;
   status: JobStatusValue;
   title: string;
@@ -433,6 +436,7 @@ export class BrokerStore {
       platform: string;
       printers: PrinterInfo[];
       defaultLabelPrinter?: string | null;
+      supportedFormats?: PrintFormat[];
       updateStatus?: AgentUpdateStatus;
     }
   ): void {
@@ -444,6 +448,9 @@ export class BrokerStore {
     agent.printers = info.printers;
     if (info.defaultLabelPrinter !== undefined) {
       agent.defaultLabelPrinter = info.defaultLabelPrinter;
+    }
+    if (info.supportedFormats !== undefined) {
+      agent.supportedFormats = info.supportedFormats;
     }
     if (info.updateStatus) {
       agent.updateStatus = info.updateStatus;

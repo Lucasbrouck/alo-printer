@@ -17,6 +17,7 @@ const els = {
   sizePreset: document.getElementById("sizePreset"),
   copies: document.getElementById("copies"),
   scaleMode: document.getElementById("scaleMode"),
+  printFormat: document.getElementById("printFormat"),
   labelTitle: document.getElementById("labelTitle"),
   labelSubtitle: document.getElementById("labelSubtitle"),
   labelSku: document.getElementById("labelSku"),
@@ -297,7 +298,7 @@ function renderAgents(agents) {
             <span class="badge ${badgeClass}">${badgeText}</span>
           </div>
           <div class="muted" style="margin:0;font-size:0.76rem">
-            ${escapeHtml(a.hostname)} · ${escapeHtml(a.platform)} · v${escapeHtml(a.version)}
+            ${escapeHtml(a.hostname)} · ${escapeHtml(a.platform)} · v${escapeHtml(a.version)}${a.supportedFormats ? ` · ${escapeHtml(a.supportedFormats.join("/").toUpperCase())}` : ""}
           </div>
           <div>${renderUpdateBadge(a.updateStatus)}</div>
           <div class="printer-tags">${printers || `<span class="empty">Aguardando lista...</span>`}</div>
@@ -486,6 +487,16 @@ async function init() {
       return;
     }
 
+    const formatSelection = els.printFormat ? els.printFormat.value : "";
+    const formatFields =
+      formatSelection === "escpos-gap"
+        ? { format: "escpos", escposMode: "gap" }
+        : formatSelection === "escpos-continuous"
+          ? { format: "escpos", escposMode: "continuous" }
+          : formatSelection === "tspl" || formatSelection === "pdf"
+            ? { format: formatSelection }
+            : {};
+
     const res = await apiFetch("/api/print-jobs", {
       method: "POST",
       body: JSON.stringify({
@@ -493,6 +504,7 @@ async function init() {
         printerName: els.printPrinter.value,
         copies: Number(els.copies.value || 1),
         scaleMode: els.scaleMode.value,
+        ...formatFields,
         label: readLabelPayload(),
       }),
     });
@@ -516,6 +528,15 @@ async function init() {
       return;
     }
     const [w, h] = els.sizePreset.value.split("x").map(Number);
+    const formatSelection = els.printFormat ? els.printFormat.value : "";
+    const formatFields =
+      formatSelection === "escpos-gap"
+        ? { format: "escpos", escposMode: "gap" }
+        : formatSelection === "escpos-continuous"
+          ? { format: "escpos", escposMode: "continuous" }
+          : formatSelection === "tspl" || formatSelection === "pdf"
+            ? { format: formatSelection }
+            : {};
     const res = await apiFetch("/api/print-jobs", {
       method: "POST",
       body: JSON.stringify({
@@ -523,6 +544,7 @@ async function init() {
         printerName: els.printPrinter.value,
         copies: 1,
         scaleMode: "noscale",
+        ...formatFields,
         label: {
           title: `TESTE ALINHAMENTO ${w}x${h}mm`,
           subtitle: "Confira se as bordas cabem na etiqueta",

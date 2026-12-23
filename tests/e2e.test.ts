@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import WebSocket from "ws";
 import { WS_CLOSE_REVOKED, verifyManifestSignature } from "@alo-printer/shared";
 import { createBrokerServer } from "../broker/src/server.js";
 import { signBlobUrlParams } from "../broker/src/crypto.js";
@@ -727,6 +729,244 @@ describe("Alô Printer — E2E Functional & Security Suite", () => {
       });
     } finally {
       await setup.cleanup();
+    }
+  });
+
+  it("15. ESP32-S3 agent auto-selects ESC/POS (gap), validates SHA-256 and octet-stream", async () => {
+    const broker = createBrokerServer({ port: 0, host: "127.0.0.1" });
+    const { baseUrl } = await broker.listen();
+    let ws: WebSocket | undefined;
+
+    try {
+      const init = await initPairing(baseUrl, {
+        hostname: "ESP32-S3-TEST",
+        platform: "esp32-s3",
+        version: "0.4.0-esp32",
+      });
+      const approveRes = await fetch(`${baseUrl}/api/agents/pair/approve`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Demo-Tenant-Token": MATRIZ_TOKEN,
+        },
+        body: JSON.stringify({ userCode: init.userCode, label: "Cozinha ESP32" }),
+      });
+      assert.equal(approveRes.status, 200);
+
+      const poll = await pollPairingOnce(baseUrl, init.deviceCode);
+      assert.equal(poll.status, "approved");
+
+      const wsUrl = baseUrl.replace(/^http/, "ws") + "/ws/agent";
+      let receivedJob: {
+        jobId: string;
+        format?: string;
+        downloadUrl: string;
+        sha256: string;
+      } | null = null;
+
+      ws = new WebSocket(wsUrl, {
+        headers: { Authorization: `Bearer ${poll.credentials.accessToken}` },
+      });
+
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString("utf8"));
+        if (msg.type === "broker.welcome") {
+          ws!.send(
+            JSON.stringify({
+              type: "agent.hello",
+              version: "0.4.0-esp32",
+              hostname: "ESP32-S3-TEST",
+              platform: "esp32-s3",
+              supportedFormats: ["escpos", "tspl"],
+              printers: [{ name: "USB ESC/POS (04B8:0E15)", isDefault: true, status: "online" }],
+              defaultLabelPrinter: "USB ESC/POS (04B8:0E15)",
+            })
+          );
+        } else if (msg.type === "print.job") {
+          receivedJob = msg;
+        }
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        ws!.once("open", () => resolve());
+        ws!.once("error", reject);
+      });
+
+      await waitFor(() => {
+        const a = broker.store.getAgent(poll.credentials.agentId);
+        return a?.supportedFormats?.includes("escpos") ? a : null;
+      });
+
+      // Omit format -> Broker MUST auto-select "escpos" for ESP32-S3!
+      const jobRes = await fetch(`${baseUrl}/api/print-jobs`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Demo-Tenant-Token": MATRIZ_TOKEN,
+        },
+        body: JSON.stringify({
+          agentId: poll.credentials.agentId,
+          copies: 1,
+          label: {
+            title: "Molho Especial — Ação",
+            subtitle: "Refrigerado (2°C a 6°C)",
+            sku: "MOL-01",
+            batch: "L100",
+            expiry: "31/12/2026",
+            widthMm: 60,
+            heightMm: 40,
+          },
+        }),
+      });
+      assert.equal(jobRes.status, 201);
+      const { job } = (await jobRes.json()) as { job: { jobId: string; format: string } };
+      assert.equal(job.format, "escpos");
+
+      const dispatched = await waitFor(() => receivedJob);
+      assert.equal(dispatched.format, "escpos");
+
+      const blobRes = await fetch(dispatched.downloadUrl, {
+        headers: { Authorization: `Bearer ${poll.credentials.accessToken}` },
+      });
+      assert.equal(blobRes.status, 200);
+      assert.equal(blobRes.headers.get("content-type"), "application/octet-stream");
+      const raw = Buffer.from(await blobRes.arrayBuffer());
+      const sha = crypto.createHash("sha256").update(raw).digest("hex");
+      assert.equal(sha, dispatched.sha256);
+
+      // ESC @ init (1B 40), GS v 0 raster (1D 76 30), and GS FF gap feed (1D 0C)
+      assert.equal(raw[0], 0x1b);
+      assert.equal(raw[1], 0x40);
+      assert.ok(raw.includes(Buffer.from([0x1d, 0x76, 0x30, 0x00])));
+      assert.equal(raw[raw.length - 2], 0x1d);
+      assert.equal(raw[raw.length - 1], 0x0c);
+
+      // Second fetch must be rejected (single-use)
+      const replayRes = await fetch(dispatched.downloadUrl, {
+        headers: { Authorization: `Bearer ${poll.credentials.accessToken}` },
+      });
+      assert.equal(replayRes.status, 410);
+    } finally {
+      ws?.close();
+      await broker.close();
+    }
+  });
+
+  it("16. Explicit TSPL and ESC/POS continuous formats generate valid raw payloads", async () => {
+    const broker = createBrokerServer({ port: 0, host: "127.0.0.1" });
+    const { baseUrl } = await broker.listen();
+    let ws: WebSocket | undefined;
+
+    try {
+      const init = await initPairing(baseUrl, {
+        hostname: "ESP32-S3-FMT",
+        platform: "esp32-s3",
+        version: "0.4.0-esp32",
+      });
+      await fetch(`${baseUrl}/api/agents/pair/approve`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Demo-Tenant-Token": MATRIZ_TOKEN,
+        },
+        body: JSON.stringify({ userCode: init.userCode, label: "Estoque ESP32" }),
+      });
+      const poll = await pollPairingOnce(baseUrl, init.deviceCode);
+      assert.equal(poll.status, "approved");
+
+      const jobsReceived: Array<{ jobId: string; format?: string; downloadUrl: string }> = [];
+      ws = new WebSocket(baseUrl.replace(/^http/, "ws") + "/ws/agent", {
+        headers: { Authorization: `Bearer ${poll.credentials.accessToken}` },
+      });
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString("utf8"));
+        if (msg.type === "broker.welcome") {
+          ws!.send(
+            JSON.stringify({
+              type: "agent.hello",
+              version: "0.4.0-esp32",
+              hostname: "ESP32-S3-FMT",
+              platform: "esp32-s3",
+              supportedFormats: ["escpos", "tspl"],
+              printers: [{ name: "USB 4Barcode", isDefault: true, status: "online" }],
+              defaultLabelPrinter: "USB 4Barcode",
+            })
+          );
+        } else if (msg.type === "print.job") {
+          jobsReceived.push(msg);
+        }
+      });
+      await new Promise<void>((resolve, reject) => {
+        ws!.once("open", () => resolve());
+        ws!.once("error", reject);
+      });
+
+      await waitFor(() => {
+        const a = broker.store.getAgent(poll.credentials.agentId);
+        return a?.printers.length ? a : null;
+      });
+
+      // TSPL job
+      const tsplRes = await fetch(`${baseUrl}/api/print-jobs`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Demo-Tenant-Token": MATRIZ_TOKEN,
+        },
+        body: JSON.stringify({
+          agentId: poll.credentials.agentId,
+          copies: 2,
+          format: "tspl",
+          label: { title: "Etiqueta TSPL", widthMm: 60, heightMm: 40 },
+        }),
+      });
+      assert.equal(tsplRes.status, 201);
+      await waitFor(() => (jobsReceived.length >= 1 ? true : null));
+      assert.equal(jobsReceived[0]!.format, "tspl");
+      const tsplBlob = Buffer.from(
+        await (
+          await fetch(jobsReceived[0]!.downloadUrl, {
+            headers: { Authorization: `Bearer ${poll.credentials.accessToken}` },
+          })
+        ).arrayBuffer()
+      );
+      const tsplHead = tsplBlob.subarray(0, 120).toString("ascii");
+      assert.ok(tsplHead.includes("SIZE 60 mm, 40 mm"));
+      assert.ok(tsplHead.includes("GAP 2 mm, 0 mm"));
+      assert.ok(tsplHead.includes("BITMAP 0,0,60,320,0,"));
+      assert.ok(tsplBlob.subarray(tsplBlob.length - 20).toString("ascii").includes("PRINT 2,1"));
+
+      // ESC/POS continuous mode (with partial cut GS V 66 00)
+      const contRes = await fetch(`${baseUrl}/api/print-jobs`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Demo-Tenant-Token": MATRIZ_TOKEN,
+        },
+        body: JSON.stringify({
+          agentId: poll.credentials.agentId,
+          copies: 1,
+          format: "escpos",
+          escposMode: "continuous",
+          label: { title: "Rolo Contínuo", widthMm: 60, heightMm: 40 },
+        }),
+      });
+      assert.equal(contRes.status, 201);
+      await waitFor(() => (jobsReceived.length >= 2 ? true : null));
+      const contBlob = Buffer.from(
+        await (
+          await fetch(jobsReceived[1]!.downloadUrl, {
+            headers: { Authorization: `Bearer ${poll.credentials.accessToken}` },
+          })
+        ).arrayBuffer()
+      );
+      assert.deepEqual(
+        contBlob.subarray(contBlob.length - 4),
+        Buffer.from([0x1d, 0x56, 0x42, 0x00])
+      );
+    } finally {
+      ws?.close();
+      await broker.close();
     }
   });
 });

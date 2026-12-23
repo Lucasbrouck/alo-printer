@@ -1,0 +1,767 @@
+#include "broker_client.h"
+#include "config.h"
+#include "usb_printer.h"
+
+#include <ArduinoJson.h>
+#include <HTTPClient.h>
+#include <WebSocketsClient.h>
+#include <WiFi.h>
+#include <WiFiClient.h>
+#include <WiFiClientSecure.h>
+#include <mbedtls/sha256.h>
+#include <mbedtls/version.h>
+#include <esp_heap_caps.h>
+#include <ctime>
+
+struct ParsedUrl {
+  bool useTls = true;
+  String host;
+  uint16_t port = 443;
+  String basePath;
+};
+
+struct PendingPrintJob {
+  bool active = false;
+  String jobId;
+  String printerName;
+  String downloadUrl;
+  String sha256;
+  String format;
+  int copies = 1;
+};
+
+static AgentConfig* cfgPtr = nullptr;
+static UiState* uiPtr = nullptr;
+static WebSocketsClient wsClient;
+static ParsedUrl parsedBroker;
+
+static String activeDeviceCode;
+static String activeUserCode;
+static uint32_t lastPairPollMs = 0;
+static uint32_t lastReconnectMs = 0;
+static uint32_t lastHeartbeatMs = 0;
+static uint32_t lastRefreshAttemptMs = 0;
+static bool wsStarted = false;
+static bool wsConnected = false;
+static bool printerUpdatePending = false;
+static PendingPrintJob pendingJob;
+
+static String getHostname() {
+  uint64_t mac = ESP.getEfuseMac();
+  char buf[32];
+  snprintf(buf, sizeof(buf), "ESP32-S3-%04X", static_cast<unsigned>(mac & 0xFFFF));
+  return String(buf);
+}
+
+static String currentPrinterDisplayName() {
+  String realName = usbPrinterGetName();
+  return realName.length() > 0 ? realName : String(ALO_PRINTER_PLACEHOLDER);
+}
+
+static ParsedUrl parseBaseUrl(const String& rawUrl) {
+  ParsedUrl out;
+  String u = rawUrl;
+  u.trim();
+  while (u.endsWith("/")) u.remove(u.length() - 1);
+
+  if (u.startsWith("https://")) {
+    out.useTls = true;
+    out.port = 443;
+    u = u.substring(8);
+  } else if (u.startsWith("http://")) {
+    out.useTls = false;
+    out.port = 80;
+    u = u.substring(7);
+  }
+
+  int slashIdx = u.indexOf('/');
+  String hostPort = (slashIdx >= 0) ? u.substring(0, slashIdx) : u;
+  out.basePath = (slashIdx >= 0) ? u.substring(slashIdx) : "";
+
+  int colonIdx = hostPort.indexOf(':');
+  if (colonIdx >= 0) {
+    out.host = hostPort.substring(0, colonIdx);
+    out.port = static_cast<uint16_t>(hostPort.substring(colonIdx + 1).toInt());
+  } else {
+    out.host = hostPort;
+  }
+  return out;
+}
+
+static int64_t currentEpochMs() {
+  time_t nowSec = time(nullptr);
+  if (nowSec < 1700000000) return 0; // Clock not synced via NTP yet
+  return static_cast<int64_t>(nowSec) * 1000LL;
+}
+
+static void syncClockIfNeeded() {
+  if (currentEpochMs() > 0) return;
+  configTime(0, 0, "pool.ntp.org", "time.google.com");
+}
+
+static bool httpPostJson(
+    const String& url,
+    const String& body,
+    int& outStatus,
+    String& outResponse) {
+  HTTPClient http;
+  bool useTls = url.startsWith("https://");
+  http.setTimeout(12000);
+
+  bool began = false;
+  if (useTls) {
+    WiFiClientSecure client;
+    // Prototype mode: accept TLS cert without hardcoded CA bundle.
+    // For production hardware appliances, pin the root CA via setCACert()/esp_crt_bundle_attach.
+    client.setInsecure();
+    began = http.begin(client, url);
+    if (!began) return false;
+    http.addHeader("Content-Type", "application/json");
+    outStatus = http.POST(body);
+    outResponse = http.getString();
+    http.end();
+    return outStatus > 0;
+  } else {
+    WiFiClient client;
+    began = http.begin(client, url);
+    if (!began) return false;
+    http.addHeader("Content-Type", "application/json");
+    outStatus = http.POST(body);
+    outResponse = http.getString();
+    http.end();
+    return outStatus > 0;
+  }
+}
+
+static void sendAgentHello() {
+  if (!wsConnected || !cfgPtr) return;
+
+  JsonDocument doc;
+  doc["type"] = "agent.hello";
+  doc["version"] = ALO_FW_VERSION;
+  doc["hostname"] = getHostname();
+  doc["platform"] = ALO_PLATFORM_NAME;
+  doc["arch"] = "xtensa-lx7";
+
+  JsonArray formats = doc["supportedFormats"].to<JsonArray>();
+  if (cfgPtr->preferredFormat == "tspl") {
+    formats.add("tspl");
+    formats.add("escpos");
+  } else {
+    formats.add("escpos");
+    formats.add("tspl");
+  }
+
+  JsonArray printers = doc["printers"].to<JsonArray>();
+  JsonObject p = printers.add<JsonObject>();
+  String name = currentPrinterDisplayName();
+  p["name"] = name;
+  p["driver"] = cfgPtr->preferredFormat == "tspl" ? "TSPL USB Host" : "ESC/POS USB Host";
+  p["isDefault"] = true;
+  p["status"] = usbPrinterIsConnected() ? "online" : "waiting_usb";
+
+  doc["defaultLabelPrinter"] = name;
+
+  String out;
+  serializeJson(doc, out);
+  wsClient.sendTXT(out);
+  Serial.printf("[WS] agent.hello enviado (%s)\n", name.c_str());
+}
+
+static void sendPrintersUpdate() {
+  if (!wsConnected || !cfgPtr) return;
+
+  JsonDocument doc;
+  doc["type"] = "agent.printers";
+  JsonArray printers = doc["printers"].to<JsonArray>();
+  JsonObject p = printers.add<JsonObject>();
+  String name = currentPrinterDisplayName();
+  p["name"] = name;
+  p["driver"] = cfgPtr->preferredFormat == "tspl" ? "TSPL USB Host" : "ESC/POS USB Host";
+  p["isDefault"] = true;
+  p["status"] = usbPrinterIsConnected() ? "online" : "waiting_usb";
+  doc["defaultLabelPrinter"] = name;
+
+  String out;
+  serializeJson(doc, out);
+  wsClient.sendTXT(out);
+  Serial.printf("[WS] agent.printers atualizado: %s\n", name.c_str());
+}
+
+static void sendJobStatus(const String& jobId, const char* status, const String& error = "") {
+  if (!wsConnected) return;
+  JsonDocument doc;
+  doc["type"] = "job.status";
+  doc["jobId"] = jobId;
+  doc["status"] = status;
+  if (error.length() > 0) {
+    doc["error"] = error;
+  }
+  String out;
+  serializeJson(doc, out);
+  wsClient.sendTXT(out);
+}
+
+static void handleIncomingWsMessage(const uint8_t* payload, size_t length) {
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, payload, length);
+  if (err) return;
+
+  const char* type = doc["type"] | "";
+  if (strcmp(type, "broker.welcome") == 0) {
+    String label = doc["label"] | "";
+    if (label.length() > 0 && cfgPtr) {
+      cfgPtr->label = label;
+    }
+    if (uiPtr) {
+      uiPtr->stationLabel = cfgPtr ? cfgPtr->label : "";
+      uiPtr->view = UiView::ONLINE;
+      uiPtr->statusLine = "Pronto para imprimir";
+      displayUiUpdate(*uiPtr);
+    }
+    sendAgentHello();
+    return;
+  }
+
+  if (strcmp(type, "agent.revoked") == 0) {
+    String reason = doc["reason"] | "revogado";
+    Serial.printf("[WS] Dispositivo revogado: %s\n", reason.c_str());
+    wsClient.disconnect();
+    wsStarted = false;
+    wsConnected = false;
+    if (cfgPtr) storageClearPairing(*cfgPtr);
+    activeDeviceCode = "";
+    activeUserCode = "";
+    if (uiPtr) {
+      uiPtr->view = UiView::ERROR;
+      uiPtr->errorText = "Dispositivo revogado";
+      uiPtr->statusLine = "Gerando novo codigo...";
+      displayUiUpdate(*uiPtr, true);
+    }
+    delay(2000);
+    return;
+  }
+
+  if (strcmp(type, "agent.restart") == 0) {
+    Serial.println("[WS] Reinicio remoto solicitado.");
+    delay(300);
+    ESP.restart();
+    return;
+  }
+
+  if (strcmp(type, "print.job") == 0) {
+    if (pendingJob.active) {
+      sendJobStatus(String(doc["jobId"] | ""), "failed", "Impressora ocupada");
+      return;
+    }
+    pendingJob.active = true;
+    pendingJob.jobId = String(doc["jobId"] | "");
+    pendingJob.printerName = String(doc["printerName"] | "");
+    pendingJob.downloadUrl = String(doc["downloadUrl"] | "");
+    pendingJob.sha256 = String(doc["sha256"] | "");
+    pendingJob.format = String(doc["format"] | "escpos");
+    pendingJob.copies = doc["copies"] | 1;
+    Serial.printf("[JOB] Enfileirado #%s formato=%s\n",
+                  pendingJob.jobId.substring(0, 8).c_str(),
+                  pendingJob.format.c_str());
+    return;
+  }
+}
+
+static void wsEvent(WStype_t type, uint8_t* payload, size_t length) {
+  switch (type) {
+    case WStype_CONNECTED:
+      wsConnected = true;
+      lastHeartbeatMs = millis();
+      Serial.println("[WS] Conectado ao Broker!");
+      break;
+
+    case WStype_DISCONNECTED:
+      wsConnected = false;
+      Serial.println("[WS] Desconectado do Broker.");
+      if (uiPtr && cfgPtr && cfgPtr->isPaired() && !pendingJob.active) {
+        uiPtr->view = UiView::CONNECTING;
+        uiPtr->statusLine = "Reconectando ao Broker...";
+        displayUiUpdate(*uiPtr);
+      }
+      break;
+
+    case WStype_TEXT:
+      handleIncomingWsMessage(payload, length);
+      break;
+
+    default:
+      break;
+  }
+}
+
+static bool initPairing() {
+  if (!cfgPtr) return false;
+  JsonDocument reqDoc;
+  reqDoc["hostname"] = getHostname();
+  reqDoc["platform"] = ALO_PLATFORM_NAME;
+  reqDoc["version"] = ALO_FW_VERSION;
+  String reqBody;
+  serializeJson(reqDoc, reqBody);
+
+  int status = 0;
+  String resp;
+  String url = cfgPtr->brokerUrl + "/api/agents/pair/init";
+  if (!httpPostJson(url, reqBody, status, resp) || status != 201) {
+    Serial.printf("[PAIR] Falha init (HTTP %d): %s\n", status, resp.c_str());
+    return false;
+  }
+
+  JsonDocument resDoc;
+  if (deserializeJson(resDoc, resp)) return false;
+
+  activeDeviceCode = String(resDoc["deviceCode"] | "");
+  activeUserCode = String(resDoc["userCode"] | "");
+  lastPairPollMs = millis();
+
+  Serial.printf("[PAIR] Codigo gerado: %s\n", activeUserCode.c_str());
+  if (uiPtr) {
+    uiPtr->view = UiView::PAIRING;
+    uiPtr->pairingCode = activeUserCode;
+    uiPtr->statusLine = "Aguardando aprovacao...";
+    displayUiUpdate(*uiPtr, true);
+  }
+  return activeDeviceCode.length() > 0;
+}
+
+static void pollPairing() {
+  if (!cfgPtr || !activeDeviceCode.length()) return;
+
+  JsonDocument reqDoc;
+  reqDoc["deviceCode"] = activeDeviceCode;
+  String reqBody;
+  serializeJson(reqDoc, reqBody);
+
+  int status = 0;
+  String resp;
+  String url = cfgPtr->brokerUrl + "/api/agents/pair/poll";
+  if (!httpPostJson(url, reqBody, status, resp)) return;
+
+  if (status == 410) {
+    Serial.println("[PAIR] Codigo expirado; gerando novo.");
+    activeDeviceCode = "";
+    activeUserCode = "";
+    return;
+  }
+  if (status != 200) return;
+
+  JsonDocument resDoc;
+  if (deserializeJson(resDoc, resp)) return;
+  if (String(resDoc["status"] | "") != "approved") return;
+
+  cfgPtr->agentId = String(resDoc["agentId"] | "");
+  cfgPtr->tenantId = String(resDoc["tenantId"] | "");
+  cfgPtr->label = String(resDoc["label"] | "ESP32-S3");
+  cfgPtr->accessToken = String(resDoc["accessToken"] | "");
+  cfgPtr->refreshToken = String(resDoc["refreshToken"] | "");
+  cfgPtr->accessTokenExpiresAt = resDoc["accessTokenExpiresAt"] | 0LL;
+  storageSaveCredentials(*cfgPtr);
+
+  activeDeviceCode = "";
+  activeUserCode = "";
+  Serial.printf("[PAIR] Pareado! station=%s agentId=%s\n",
+                cfgPtr->label.c_str(), cfgPtr->agentId.c_str());
+  if (uiPtr) {
+    uiPtr->stationLabel = cfgPtr->label;
+    uiPtr->view = UiView::CONNECTING;
+    uiPtr->statusLine = "Conectando WebSocket...";
+    displayUiUpdate(*uiPtr, true);
+  }
+}
+
+static bool refreshTokens() {
+  if (!cfgPtr || !cfgPtr->refreshToken.length()) return false;
+  lastRefreshAttemptMs = millis();
+
+  JsonDocument reqDoc;
+  reqDoc["refreshToken"] = cfgPtr->refreshToken;
+  String reqBody;
+  serializeJson(reqDoc, reqBody);
+
+  int status = 0;
+  String resp;
+  String url = cfgPtr->brokerUrl + "/api/agents/token/refresh";
+  if (!httpPostJson(url, reqBody, status, resp)) {
+    return false;
+  }
+
+  if (status == 401 || status == 403) {
+    Serial.printf("[AUTH] Refresh rejeitado (HTTP %d); limpando pareamento.\n", status);
+    storageClearPairing(*cfgPtr);
+    wsStarted = false;
+    wsConnected = false;
+    return false;
+  }
+  if (status != 200) return false;
+
+  JsonDocument resDoc;
+  if (deserializeJson(resDoc, resp)) return false;
+
+  cfgPtr->accessToken = String(resDoc["accessToken"] | "");
+  cfgPtr->refreshToken = String(resDoc["refreshToken"] | "");
+  cfgPtr->accessTokenExpiresAt = resDoc["accessTokenExpiresAt"] | 0LL;
+  storageSaveCredentials(*cfgPtr);
+  Serial.println("[AUTH] Token rotacionado e salvo em NVS.");
+  return true;
+}
+
+static void startWebSocket() {
+  if (!cfgPtr || !cfgPtr->accessToken.length()) return;
+  parsedBroker = parseBaseUrl(cfgPtr->brokerUrl);
+  String wsPath = parsedBroker.basePath + "/ws/agent";
+
+  wsClient.onEvent(wsEvent);
+  wsClient.setReconnectInterval(4000);
+  String headers = "Authorization: Bearer " + cfgPtr->accessToken;
+  wsClient.setExtraHeaders(headers.c_str());
+
+  if (parsedBroker.useTls) {
+    wsClient.beginSSL(parsedBroker.host.c_str(), parsedBroker.port, wsPath.c_str());
+  } else {
+    wsClient.begin(parsedBroker.host.c_str(), parsedBroker.port, wsPath.c_str());
+  }
+  wsStarted = true;
+  lastReconnectMs = millis();
+  Serial.printf("[WS] Iniciando %s://%s:%u%s\n",
+                parsedBroker.useTls ? "wss" : "ws",
+                parsedBroker.host.c_str(),
+                parsedBroker.port,
+                wsPath.c_str());
+}
+
+static String sha256ToHex(const uint8_t digest[32]) {
+  static const char hex[] = "0123456789abcdef";
+  char out[65];
+  for (int i = 0; i < 32; i++) {
+    out[i * 2] = hex[(digest[i] >> 4) & 0x0F];
+    out[i * 2 + 1] = hex[digest[i] & 0x0F];
+  }
+  out[64] = '\0';
+  return String(out);
+}
+
+static bool downloadWithSha256(
+    const String& url,
+    const String& bearerToken,
+    uint8_t** outBuf,
+    size_t& outLen,
+    String& outHexSha,
+    String& outError) {
+  *outBuf = nullptr;
+  outLen = 0;
+
+  HTTPClient http;
+  http.setTimeout(15000);
+  bool useTls = url.startsWith("https://");
+
+  WiFiClient plainClient;
+  WiFiClientSecure secureClient;
+  if (useTls) {
+    secureClient.setInsecure();
+    if (!http.begin(secureClient, url)) {
+      outError = "Falha TLS ao abrir blob";
+      return false;
+    }
+  } else {
+    if (!http.begin(plainClient, url)) {
+      outError = "Falha HTTP ao abrir blob";
+      return false;
+    }
+  }
+
+  http.addHeader("Authorization", "Bearer " + bearerToken);
+  int code = http.GET();
+  if (code != 200) {
+    outError = "HTTP " + String(code) + " no download";
+    http.end();
+    return false;
+  }
+
+  int contentLen = http.getSize();
+  if (contentLen > static_cast<int>(ALO_MAX_PAYLOAD_BYTES)) {
+    outError = "Payload excede limite (512KB)";
+    http.end();
+    return false;
+  }
+
+  size_t capacity = (contentLen > 0) ? static_cast<size_t>(contentLen) : 65536;
+  uint8_t* buf = static_cast<uint8_t*>(
+      psramFound() ? ps_malloc(capacity) : malloc(capacity));
+  if (!buf) {
+    outError = "Sem memoria PSRAM/RAM";
+    http.end();
+    return false;
+  }
+
+  mbedtls_sha256_context ctx;
+  mbedtls_sha256_init(&ctx);
+#if defined(MBEDTLS_VERSION_NUMBER) && MBEDTLS_VERSION_NUMBER >= 0x03000000
+  mbedtls_sha256_starts(&ctx, 0);
+#else
+  mbedtls_sha256_starts_ret(&ctx, 0);
+#endif
+
+  WiFiClient* stream = http.getStreamPtr();
+  size_t total = 0;
+  uint32_t lastByteMs = millis();
+
+  while (http.connected() && (contentLen < 0 || total < static_cast<size_t>(contentLen))) {
+    size_t avail = stream->available();
+    if (avail == 0) {
+      if (millis() - lastByteMs > 8000) break;
+      delay(5);
+      continue;
+    }
+    if (total + avail > capacity) {
+      size_t newCap = min(static_cast<size_t>(ALO_MAX_PAYLOAD_BYTES), max(capacity * 2, total + avail));
+      if (total + avail > newCap) {
+        outError = "Payload excedeu 512KB";
+        free(buf);
+        mbedtls_sha256_free(&ctx);
+        http.end();
+        return false;
+      }
+      uint8_t* grown = static_cast<uint8_t*>(
+          psramFound() ? ps_realloc(buf, newCap) : realloc(buf, newCap));
+      if (!grown) {
+        outError = "Falha realocar PSRAM";
+        free(buf);
+        mbedtls_sha256_free(&ctx);
+        http.end();
+        return false;
+      }
+      buf = grown;
+      capacity = newCap;
+    }
+
+    int readBytes = stream->readBytes(buf + total, avail);
+    if (readBytes > 0) {
+#if defined(MBEDTLS_VERSION_NUMBER) && MBEDTLS_VERSION_NUMBER >= 0x03000000
+      mbedtls_sha256_update(&ctx, buf + total, static_cast<size_t>(readBytes));
+#else
+      mbedtls_sha256_update_ret(&ctx, buf + total, static_cast<size_t>(readBytes));
+#endif
+      total += static_cast<size_t>(readBytes);
+      lastByteMs = millis();
+    }
+  }
+
+  uint8_t digest[32];
+#if defined(MBEDTLS_VERSION_NUMBER) && MBEDTLS_VERSION_NUMBER >= 0x03000000
+  mbedtls_sha256_finish(&ctx, digest);
+#else
+  mbedtls_sha256_finish_ret(&ctx, digest);
+#endif
+  mbedtls_sha256_free(&ctx);
+  http.end();
+
+  if (total == 0) {
+    free(buf);
+    outError = "Download vazio";
+    return false;
+  }
+
+  *outBuf = buf;
+  outLen = total;
+  outHexSha = sha256ToHex(digest);
+  return true;
+}
+
+static void processPendingJob() {
+  if (!pendingJob.active || !cfgPtr) return;
+  PendingPrintJob job = pendingJob;
+  pendingJob.active = false;
+
+  if (uiPtr) {
+    uiPtr->view = UiView::PRINTING;
+    uiPtr->activeJobShort = job.jobId.substring(0, 8);
+    uiPtr->activeJobBytes = 0;
+    displayUiUpdate(*uiPtr, true);
+  }
+
+  sendJobStatus(job.jobId, "downloading");
+  wsClient.loop();
+
+  uint8_t* rawBuf = nullptr;
+  size_t rawLen = 0;
+  String actualSha;
+  String errMsg;
+
+  bool dlOk = downloadWithSha256(
+      job.downloadUrl, cfgPtr->accessToken, &rawBuf, rawLen, actualSha, errMsg);
+  if (!dlOk) {
+    Serial.printf("[JOB] Erro download: %s\n", errMsg.c_str());
+    sendJobStatus(job.jobId, "failed", errMsg);
+    if (uiPtr) {
+      uiPtr->view = UiView::ERROR;
+      uiPtr->errorText = "Falha no download";
+      uiPtr->statusLine = errMsg;
+      displayUiUpdate(*uiPtr, true);
+    }
+    return;
+  }
+
+  if (!actualSha.equalsIgnoreCase(job.sha256)) {
+    free(rawBuf);
+    Serial.printf("[JOB] SHA-256 invalido! esperado=%s obtido=%s\n",
+                  job.sha256.c_str(), actualSha.c_str());
+    sendJobStatus(job.jobId, "failed", "SHA-256 mismatch");
+    if (uiPtr) {
+      uiPtr->view = UiView::ERROR;
+      uiPtr->errorText = "SHA-256 invalido";
+      uiPtr->statusLine = "Etiqueta bloqueada por seguranca";
+      displayUiUpdate(*uiPtr, true);
+    }
+    return;
+  }
+
+  if (uiPtr) {
+    uiPtr->activeJobBytes = rawLen;
+    displayUiUpdate(*uiPtr, true);
+  }
+
+  if (!usbPrinterIsConnected()) {
+    free(rawBuf);
+    sendJobStatus(job.jobId, "failed", "Impressora USB desconectada");
+    if (uiPtr) {
+      uiPtr->view = UiView::ERROR;
+      uiPtr->errorText = "Impressora desconectada";
+      uiPtr->statusLine = "Conecte o cabo USB OTG";
+      displayUiUpdate(*uiPtr, true);
+    }
+    return;
+  }
+
+  sendJobStatus(job.jobId, "printing");
+  wsClient.loop();
+
+  bool printOk = usbPrinterWrite(rawBuf, rawLen, ALO_USB_WRITE_TIMEOUT_MS);
+  free(rawBuf);
+
+  if (printOk) {
+    sendJobStatus(job.jobId, "printed");
+    if (uiPtr) {
+      uiPtr->printedCount += static_cast<uint32_t>(max(1, job.copies));
+      uiPtr->view = UiView::ONLINE;
+      uiPtr->statusLine = "Impresso!";
+      displayUiUpdate(*uiPtr, true);
+    }
+    Serial.printf("[JOB] Impresso #%s (%u bytes)\n",
+                  job.jobId.substring(0, 8).c_str(),
+                  static_cast<unsigned>(rawLen));
+  } else {
+    sendJobStatus(job.jobId, "failed", "Erro na escrita USB");
+    if (uiPtr) {
+      uiPtr->view = UiView::ERROR;
+      uiPtr->errorText = "Erro na impressora USB";
+      uiPtr->statusLine = "Verifique papel/energia/cabo";
+      displayUiUpdate(*uiPtr, true);
+    }
+  }
+}
+
+void brokerClientBegin(AgentConfig& cfg, UiState& ui) {
+  cfgPtr = &cfg;
+  uiPtr = &ui;
+  parsedBroker = parseBaseUrl(cfg.brokerUrl);
+  syncClockIfNeeded();
+}
+
+void brokerClientNotifyPrinterChanged(bool connected, const String& printerName) {
+  if (uiPtr) {
+    uiPtr->usbConnected = connected;
+    uiPtr->usbPrinterName = printerName;
+    displayUiUpdate(*uiPtr);
+  }
+  printerUpdatePending = true;
+}
+
+bool brokerClientIsOnline() {
+  return wsConnected;
+}
+
+void brokerClientLoop() {
+  if (!cfgPtr || WiFi.status() != WL_CONNECTED) return;
+
+  // Step 1: Pair via OAuth Device Flow if not paired yet
+  if (!cfgPtr->isPaired()) {
+    if (!activeDeviceCode.length()) {
+      if (millis() - lastPairPollMs > 3000 || lastPairPollMs == 0) {
+        if (!initPairing()) {
+          lastPairPollMs = millis();
+          if (uiPtr) {
+            uiPtr->view = UiView::ERROR;
+            uiPtr->errorText = "Broker indisponivel";
+            uiPtr->statusLine = cfgPtr->brokerUrl;
+            displayUiUpdate(*uiPtr);
+          }
+        }
+      }
+    } else if (millis() - lastPairPollMs >= ALO_PAIR_POLL_INTERVAL_MS) {
+      lastPairPollMs = millis();
+      pollPairing();
+    }
+    return;
+  }
+
+  // Step 2: Refresh JWT before expiry (or right after boot if clock isn't synced yet)
+  int64_t nowMs = currentEpochMs();
+  bool needsRefresh = !cfgPtr->accessToken.length() ||
+                      (nowMs > 0 && cfgPtr->accessTokenExpiresAt > 0 &&
+                       nowMs + ALO_TOKEN_REFRESH_MARGIN_MS >= cfgPtr->accessTokenExpiresAt);
+
+  if (needsRefresh && (millis() - lastRefreshAttemptMs > 10000 || lastRefreshAttemptMs == 0)) {
+    if (refreshTokens()) {
+      if (wsStarted) {
+        wsClient.disconnect();
+        wsStarted = false;
+        wsConnected = false;
+      }
+    }
+    if (!cfgPtr->isPaired()) return;
+  }
+
+  // Step 3: Start / maintain outbound WebSocket
+  if (!wsStarted && cfgPtr->accessToken.length()) {
+    startWebSocket();
+  }
+
+  if (wsStarted) {
+    wsClient.loop();
+  }
+
+  if (wsConnected) {
+    if (printerUpdatePending) {
+      printerUpdatePending = false;
+      sendPrintersUpdate();
+    }
+
+    if (millis() - lastHeartbeatMs >= ALO_HEARTBEAT_INTERVAL_MS) {
+      lastHeartbeatMs = millis();
+      JsonDocument ping;
+      ping["type"] = "ping";
+      ping["ts"] = (nowMs > 0) ? nowMs : static_cast<int64_t>(millis());
+      String out;
+      serializeJson(ping, out);
+      wsClient.sendTXT(out);
+    }
+
+    if (pendingJob.active) {
+      processPendingJob();
+    }
+  } else if (wsStarted && millis() - lastReconnectMs > 25000) {
+    // Rotate token once if repeated WS reconnects stall (e.g., expired JWT after reboot)
+    lastReconnectMs = millis();
+    if (millis() - lastRefreshAttemptMs > 15000) {
+      if (refreshTokens()) {
+        wsClient.disconnect();
+        wsStarted = false;
+      }
+    }
+  }
+}

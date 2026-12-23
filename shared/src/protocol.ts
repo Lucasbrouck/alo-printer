@@ -67,6 +67,12 @@ export type AgentReportedJobStatus = z.infer<typeof AgentReportedJobStatusSchema
 export const ScaleModeSchema = z.enum(["noscale", "fit"]);
 export type ScaleMode = z.infer<typeof ScaleModeSchema>;
 
+export const PrintFormatSchema = z.enum(["pdf", "escpos", "tspl"]);
+export type PrintFormat = z.infer<typeof PrintFormatSchema>;
+
+export const EscposFeedModeSchema = z.enum(["gap", "continuous"]);
+export type EscposFeedMode = z.infer<typeof EscposFeedModeSchema>;
+
 export const AgentHelloMessageSchema = z.object({
   type: z.literal("agent.hello"),
   version: z.string().min(1).max(40),
@@ -75,6 +81,7 @@ export const AgentHelloMessageSchema = z.object({
   arch: z.string().max(40).optional(),
   printers: z.array(PrinterInfoSchema).max(200),
   defaultLabelPrinter: z.string().min(1).max(200).nullable().optional(),
+  supportedFormats: z.array(PrintFormatSchema).min(1).max(10).optional(),
   updateStatus: AgentUpdateStatusSchema.optional(),
 });
 
@@ -132,6 +139,7 @@ export const BrokerPrintJobMessageSchema = z.object({
   sha256: z.string().regex(/^[a-f0-9]{64}$/),
   copies: z.number().int().min(1).max(50),
   scaleMode: ScaleModeSchema,
+  format: PrintFormatSchema.optional(),
   expiresAt: z.number().int().positive(),
 });
 export type BrokerPrintJobMessage = z.infer<typeof BrokerPrintJobMessageSchema>;
@@ -181,6 +189,8 @@ export const CreatePrintJobRequestSchema = z.object({
   printerName: z.string().min(1).max(200).optional(),
   copies: z.number().int().min(1).max(50).default(1),
   scaleMode: ScaleModeSchema.default("noscale"),
+  format: PrintFormatSchema.optional(),
+  escposMode: EscposFeedModeSchema.default("gap").optional(),
   label: LabelPayloadSchema,
 });
 export type CreatePrintJobRequest = z.infer<typeof CreatePrintJobRequestSchema>;
