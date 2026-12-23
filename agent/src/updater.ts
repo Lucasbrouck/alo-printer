@@ -23,6 +23,7 @@ export interface ApplyUpdateResult {
   applied: boolean;
   fromVersion?: string;
   toVersion?: string;
+  appliedArtifactPath?: string;
   rejectedReason?: string;
 }
 
@@ -159,7 +160,8 @@ export class AgentUpdater {
 
       // Promote staged artifact into current/
       await fs.mkdir(this.currentDir, { recursive: true });
-      await fs.copyFile(artifactPath, path.join(this.currentDir, path.basename(pending.filename)));
+      const promotedPath = path.join(this.currentDir, path.basename(pending.filename));
+      await fs.copyFile(artifactPath, promotedPath);
 
       await fs.writeFile(
         this.appliedPath,
@@ -191,6 +193,7 @@ export class AgentUpdater {
         applied: true,
         fromVersion: this.options.currentVersion,
         toVersion: pending.version,
+        appliedArtifactPath: promotedPath,
       };
     } catch (err) {
       // Tampered or corrupted staging bundle: wipe it immediately and refuse to apply

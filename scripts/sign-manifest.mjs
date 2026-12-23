@@ -51,20 +51,20 @@ const PLATFORM_FILES = [
   {
     platform: "darwin-arm64",
     label: "macOS (Apple Silicon M1–M4)",
-    filename: "alo-printer-darwin-arm64.tar.gz",
-    installerType: "tar.gz",
+    filename: "alo-printer-darwin-arm64.dmg",
+    installerType: "dmg",
   },
   {
     platform: "darwin-x64",
     label: "macOS (Intel)",
-    filename: "alo-printer-darwin-x64.tar.gz",
-    installerType: "tar.gz",
+    filename: "alo-printer-darwin-x64.dmg",
+    installerType: "dmg",
   },
   {
     platform: "linux-x64",
     label: "Linux (x64)",
-    filename: "alo-printer-linux-x64.tar.gz",
-    installerType: "tar.gz",
+    filename: "alo-printer-linux-x64.AppImage",
+    installerType: "AppImage",
   },
 ];
 

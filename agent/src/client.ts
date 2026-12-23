@@ -7,6 +7,7 @@ import {
   BrokerToAgentMessageSchema,
   WS_CLOSE_REVOKED,
   type AgentToBrokerMessage,
+  type AgentUpdateStatus,
   type BrokerPrintJobMessage,
   type PrinterInfo,
 } from "@alo-printer/shared";
@@ -39,8 +40,21 @@ function computeBackoffWithJitter(attempt: number): number {
   return Math.round(jitter);
 }
 
+export interface AgentJobUiEvent {
+  jobId: string;
+  printerName: string;
+  copies: number;
+  status: "downloading" | "printing" | "printed" | "failed";
+  error?: string;
+  ts: number;
+}
+
 export interface AgentEventHooks {
   onConnected?: (creds: StoredCredentials) => void;
+  onDisconnected?: () => void;
+  onPrintersChanged?: (printers: PrinterInfo[]) => void;
+  onUpdateStatusChanged?: (status: AgentUpdateStatus) => void;
+  onJobEvent?: (event: AgentJobUiEvent) => void;
   onJobCompleted?: (jobId: string, result: PrintPdfResult, tempPdfPath: string) => void;
   onRevoked?: (reason: string) => void;
   onRestartRequested?: (reason: string) => void;
@@ -115,7 +129,9 @@ export class AloPrinterAgent {
       this.reconnectAttempt = 0;
       const printers = await this.safeListPrinters();
       this.lastPrinterSnapshot = JSON.stringify(printers);
+      this.hooks.onPrintersChanged?.(printers);
 
+      const updateStatus = this.updater?.getStatus();
       this.send({
         type: "agent.hello",
         version: this.config.version,
@@ -123,11 +139,14 @@ export class AloPrinterAgent {
         platform: `${process.platform}-${process.arch}`,
         arch: process.arch,
         printers,
-        updateStatus: this.updater?.getStatus(),
+        updateStatus,
       });
 
       this.startTimers();
       this.hooks.onConnected?.(creds);
+      if (updateStatus) {
+        this.hooks.onUpdateStatusChanged?.(updateStatus);
+      }
     });
 
     ws.on("message", (raw) => {
@@ -183,6 +202,7 @@ export class AloPrinterAgent {
         this.hooks.onRevoked?.(reasonBuf.toString("utf8") || "revoked");
         return;
       }
+      this.hooks.onDisconnected?.();
       if (!this.stopped && !this.revoked) {
         this.scheduleReconnect();
       }
@@ -207,6 +227,13 @@ export class AloPrinterAgent {
     const tempPdfPath = path.join(os.tmpdir(), `alo-print-${job.jobId}.pdf`);
     this.activeJobsCount++;
     this.send({ type: "job.status", jobId: job.jobId, status: "downloading" });
+    this.hooks.onJobEvent?.({
+      jobId: job.jobId,
+      printerName: job.printerName,
+      copies: job.copies,
+      status: "downloading",
+      ts: Date.now(),
+    });
 
     try {
       const creds = await this.vault.load();
@@ -241,6 +268,13 @@ export class AloPrinterAgent {
       await fs.writeFile(tempPdfPath, pdfBytes, { mode: 0o600 });
 
       this.send({ type: "job.status", jobId: job.jobId, status: "printing" });
+      this.hooks.onJobEvent?.({
+        jobId: job.jobId,
+        printerName: job.printerName,
+        copies: job.copies,
+        status: "printing",
+        ts: Date.now(),
+      });
 
       const result = await printPdfSilently({
         printerName: job.printerName,
@@ -251,6 +285,13 @@ export class AloPrinterAgent {
       });
 
       this.send({ type: "job.status", jobId: job.jobId, status: "printed" });
+      this.hooks.onJobEvent?.({
+        jobId: job.jobId,
+        printerName: result.printerName,
+        copies: result.copies,
+        status: "printed",
+        ts: Date.now(),
+      });
       this.hooks.onJobCompleted?.(job.jobId, result, tempPdfPath);
     } catch (err) {
       const message = err instanceof Error ? err.message : "Unknown print error";
@@ -259,6 +300,14 @@ export class AloPrinterAgent {
         jobId: job.jobId,
         status: "failed",
         error: message.slice(0, 480),
+      });
+      this.hooks.onJobEvent?.({
+        jobId: job.jobId,
+        printerName: job.printerName,
+        copies: job.copies,
+        status: "failed",
+        error: message.slice(0, 200),
+        ts: Date.now(),
       });
     } finally {
       this.activeJobsCount = Math.max(0, this.activeJobsCount - 1);
@@ -269,20 +318,37 @@ export class AloPrinterAgent {
 
   private async runUpdateCheck(): Promise<void> {
     if (!this.updater) {
-      this.send({
-        type: "agent.update_status",
-        updateStatus: {
-          state: "error",
-          currentVersion: this.config.version,
-          lastCheckedAt: Date.now(),
-          error: "Updater public key not configured",
-        },
-      });
+      const errStatus: AgentUpdateStatus = {
+        state: "error",
+        currentVersion: this.config.version,
+        lastCheckedAt: Date.now(),
+        error: "Updater public key not configured",
+      };
+      this.hooks.onUpdateStatusChanged?.(errStatus);
+      this.send({ type: "agent.update_status", updateStatus: errStatus });
       return;
     }
 
+    this.hooks.onUpdateStatusChanged?.({
+      state: "checking",
+      currentVersion: this.config.version,
+      lastCheckedAt: Date.now(),
+    });
     const status = await this.updater.checkAndStageUpdate();
+    this.hooks.onUpdateStatusChanged?.(status);
     this.send({ type: "agent.update_status", updateStatus: status });
+  }
+
+  async refreshPrintersNow(): Promise<PrinterInfo[]> {
+    const printers = await this.safeListPrinters();
+    this.lastPrinterSnapshot = JSON.stringify(printers);
+    this.hooks.onPrintersChanged?.(printers);
+    this.send({ type: "agent.printers", printers });
+    return printers;
+  }
+
+  async triggerUpdateCheck(): Promise<void> {
+    await this.runUpdateCheck();
   }
 
   private async handleGracefulRestart(reason: string): Promise<void> {
@@ -320,6 +386,7 @@ export class AloPrinterAgent {
       const snapshot = JSON.stringify(printers);
       if (snapshot !== this.lastPrinterSnapshot) {
         this.lastPrinterSnapshot = snapshot;
+        this.hooks.onPrintersChanged?.(printers);
         this.send({ type: "agent.printers", printers });
       }
     }, this.config.printerRefreshIntervalMs);

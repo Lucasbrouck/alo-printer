@@ -46,13 +46,22 @@ function getMockPrintersFromEnv(): PrinterInfo[] {
 }
 
 async function resolveSumatraPdfPath(): Promise<string | undefined> {
-  const besideExe = path.join(path.dirname(process.execPath), "SumatraPDF-3.4.6-32.exe");
-  try {
-    await fs.access(besideExe);
-    return besideExe;
-  } catch {
-    return undefined;
+  const candidates: string[] = [];
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  if (resourcesPath) {
+    candidates.push(path.join(resourcesPath, "SumatraPDF-3.4.6-32.exe"));
   }
+  candidates.push(path.join(path.dirname(process.execPath), "SumatraPDF-3.4.6-32.exe"));
+
+  for (const candidate of candidates) {
+    try {
+      await fs.access(candidate);
+      return candidate;
+    } catch {
+      // Try next candidate
+    }
+  }
+  return undefined;
 }
 
 /**

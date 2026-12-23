@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none';"
+  />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Alô Printer</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="brand">
+        <img src="../assets/icon.png" alt="Alô Printer" class="brand-icon" />
+        <div>
+          <h1>Alô Printer</h1>
+          <p id="hostText" class="brand-sub">Carregando...</p>
+        </div>
+      </div>
+      <span id="versionPill" class="version-pill">v0.2.0</span>
+    </header>
+
+    <!-- Connecting / Loading View -->
+    <section id="connectingView" class="card center-card">
+      <div class="spinner" aria-hidden="true"></div>
+      <h2>Conectando...</h2>
+      <p class="muted">Estamos preparando tudo para imprimir suas etiquetas automaticamente.</p>
+    </section>
+
+    <!-- Pairing View (First-time setup) -->
+    <section id="pairingView" class="hidden">
+      <div class="card hero-card">
+        <div class="hero-icon blue" aria-hidden="true">🔗</div>
+        <h2>Conecte este computador</h2>
+        <p class="muted">
+          É rápido — basta digitar o código abaixo no painel do seu site uma única vez.
+        </p>
+
+        <div class="code-box">
+          <span id="pairCode" class="pair-code">--- ---</span>
+          <span id="pairTimer" class="pair-timer">Expira em 5:00</span>
+        </div>
+
+        <div class="btn-group">
+          <button id="copyCodeBtn" type="button" class="btn primary full">
+            Copiar código
+          </button>
+          <button id="openSitePairBtn" type="button" class="btn secondary full">
+            Abrir painel no site
+          </button>
+        </div>
+      </div>
+
+      <div class="card steps-card">
+        <h3>Como fazer (3 passos rápidos)</h3>
+        <ol class="steps">
+          <li><strong>Clique em "Copiar código"</strong> acima.</li>
+          <li><strong>Abra o site</strong> e vá em <em>"Parear Computador"</em>.</li>
+          <li><strong>Cole o código</strong> e dê um nome (ex.: <em>PC Estoque</em>). Pronto!</li>
+        </ol>
+      </div>
+    </section>
+
+    <!-- Connected / Reconnecting View -->
+    <section id="connectedView" class="hidden">
+      <div id="statusBanner" class="banner ready">
+        <div id="statusEmoji" class="banner-icon" aria-hidden="true">✅</div>
+        <div>
+          <h2 id="statusTitle">Tudo pronto para imprimir!</h2>
+          <p id="statusDesc">Conectado como <strong id="stationLabel">PC</strong>. Pode fechar esta janela — o ícone continua perto do relógio.</p>
+        </div>
+      </div>
+
+      <!-- Update Ready Callout -->
+      <div id="updateReadyCard" class="card update-ready hidden">
+        <div>
+          <strong id="updateReadyTitle">Nova versão pronta!</strong>
+          <p class="muted small">Será instalada automaticamente quando você reiniciar o aplicativo.</p>
+        </div>
+        <button id="restartNowBtn" type="button" class="btn warning">
+          Atualizar e reiniciar agora
+        </button>
+      </div>
+
+      <!-- Printers Card -->
+      <div class="card">
+        <div class="card-head">
+          <h3>Impressoras encontradas</h3>
+          <button id="refreshPrintersBtn" type="button" class="btn link">Atualizar</button>
+        </div>
+        <ul id="printersList" class="item-list">
+          <li class="empty">Procurando impressoras...</li>
+        </ul>
+      </div>
+
+      <!-- Recent Jobs Card -->
+      <div class="card">
+        <div class="card-head">
+          <h3>Últimas impressões</h3>
+        </div>
+        <ul id="jobsList" class="item-list">
+          <li class="empty">Nenhuma etiqueta impressa ainda nesta sessão.</li>
+        </ul>
+      </div>
+
+      <!-- Updates & Footer Card -->
+      <div class="card compact">
+        <div class="card-head" style="margin-bottom:0">
+          <div>
+            <strong class="small-title">Atualizações automáticas</strong>
+            <p id="updateStatusText" class="muted small" style="margin:2px 0 0">Você está na versão mais recente.</p>
+          </div>
+          <button id="checkUpdateBtn" type="button" class="btn ghost small-btn">Verificar</button>
+        </div>
+      </div>
+
+      <div class="footer-links">
+        <button id="openSiteConnectedBtn" type="button" class="btn link">Abrir painel no site</button>
+        <span class="dot">·</span>
+        <button id="unpairBtn" type="button" class="btn link danger-link">Desconectar este computador</button>
+      </div>
+    </section>
+
+    <!-- Error / Revoked View -->
+    <section id="errorView" class="card center-card hidden">
+      <div class="hero-icon amber" aria-hidden="true">⚠️</div>
+      <h2 id="errorTitle">Ops! Precisamos reconectar</h2>
+      <p id="errorDesc" class="muted">Algo interrompeu a conexão com o servidor.</p>
+      <button id="newCodeBtn" type="button" class="btn primary full">
+        Gerar novo código
+      </button>
+    </section>
+
+    <!-- Unpair Confirmation Modal -->
+    <div id="unpairModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal">
+        <h3>Desconectar este computador?</h3>
+        <p class="muted">
+          As impressões enviadas pelo site vão parar de chegar neste PC até você parear novamente com um novo código.
+        </p>
+        <div class="modal-actions">
+          <button id="cancelUnpairBtn" type="button" class="btn secondary">Cancelar</button>
+          <button id="confirmUnpairBtn" type="button" class="btn danger">Desconectar</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="renderer.js"></script>
+</body>
+</html>

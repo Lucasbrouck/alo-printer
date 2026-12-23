@@ -20,7 +20,7 @@ export const ReleaseArtifactSchema = z.object({
   platform: PlatformKeySchema,
   label: z.string().min(1).max(80),
   filename: z.string().min(1).max(160),
-  installerType: z.enum(["exe", "dmg", "tar.gz"]),
+  installerType: z.enum(["exe", "dmg", "tar.gz", "AppImage"]),
   url: z.string().min(1).max(1000),
   sha256: z.string().regex(/^[a-f0-9]{64}$/),
   size: z.number().int().nonnegative(),

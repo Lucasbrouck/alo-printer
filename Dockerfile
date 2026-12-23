@@ -7,8 +7,9 @@ COPY package.json package-lock.json tsconfig.base.json ./
 COPY shared/package.json ./shared/package.json
 COPY broker/package.json ./broker/package.json
 COPY agent/package.json ./agent/package.json
+COPY desktop/package.json ./desktop/package.json
 
-RUN npm ci
+RUN npm ci --workspace=shared --workspace=broker
 
 COPY shared ./shared
 COPY broker ./broker
@@ -25,6 +26,7 @@ COPY package.json package-lock.json ./
 COPY shared/package.json ./shared/package.json
 COPY broker/package.json ./broker/package.json
 COPY agent/package.json ./agent/package.json
+COPY desktop/package.json ./desktop/package.json
 
 RUN npm ci --omit=dev --workspace=shared --workspace=broker
 
