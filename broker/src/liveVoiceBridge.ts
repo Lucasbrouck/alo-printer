@@ -18,6 +18,7 @@ export interface VoicePrintToolInput {
   observacao?: string;
   lote?: string;
   validade?: string;
+  validadeDias?: number;
   copias?: number;
 }
 
@@ -27,7 +28,13 @@ export type DispatchVoicePrintFn = (params: {
   input: VoicePrintToolInput;
   reqHostHeader?: string;
   reqProto?: string;
-}) => Promise<{ jobId: string; copies: number; title: string }>;
+}) => Promise<{
+  jobId: string;
+  copies: number;
+  title: string;
+  manipulatedAt: string;
+  expiry: string;
+}>;
 
 function rejectUpgrade(socket: Duplex, statusLine: string): void {
   socket.write(
@@ -42,6 +49,16 @@ function normalizeText(value: string): string {
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
     .trim();
+}
+
+function formatBrazilDateOffset(offsetDays = 0): string {
+  const dt = new Date(Date.now() + offsetDays * 86_400_000);
+  return new Intl.DateTimeFormat("pt-BR", {
+    timeZone: "America/Sao_Paulo",
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+  }).format(dt);
 }
 
 function formatBrazilNow(): string {
@@ -247,16 +264,25 @@ export class LiveVoiceBridge {
         httpOptions: { apiVersion: "v1beta" },
       });
 
+      const todayStr = formatBrazilDateOffset(0);
+      const defaultExpiryStr = formatBrazilDateOffset(5);
+
       const systemInstruction = [
-        `Você é a assistente de voz em tempo real da Alô Chefia na cozinha do restaurante "${tenantName}".`,
-        `Data e hora atuais (Brasília): ${formatBrazilNow()}.`,
-        `Fale SEMPRE em português brasileiro natural, simpático e BEM DIRETO (1 a 2 frases curtas por vez).`,
+        `Você é a Cibele, assistente de voz da Alô Chefia na cozinha do restaurante "${tenantName}".`,
+        `Data e hora atuais (Brasília): ${formatBrazilNow()}. Hoje: ${todayStr}. Validade padrão (+5 dias): ${defaultExpiryStr}.`,
+        `Fale SEMPRE em português brasileiro natural, rápida e objetiva (no máximo 1 frase curta por resposta).`,
         `Você pode:`,
         `- Imprimir etiquetas de validade/manipulação usando a ferramenta "imprimir_etiqueta".`,
         `- Consultar o estoque demo usando "consultar_estoque".`,
         `- Registrar entrada ou saída do estoque demo usando "movimentar_estoque".`,
-        `IMPORTANTE: Quando "movimentar_estoque" retornar status "ambiguo", NUNCA adivinhe — pergunte claramente ao operador qual das opções ele quer antes de executar.`,
-        `Quando o operador se despedir ("valeu", "obrigado", "tchau", "só isso", "encerrar"), dê uma despedida curtíssima e chame "encerrar_conversa".`,
+        `REGRAS DE ETIQUETA (SIGA À RISCA):`,
+        `1. A ÚNICA informação obrigatória que o operador precisa dizer é o NOME DO PRODUTO.`,
+        `2. NUNCA peça lote, observação, data de manipulação ou validade. Só pergunte se o operador não informou o produto.`,
+        `3. Data de manipulação é SEMPRE hoje (${todayStr}). Data de validade é SEMPRE +5 dias (${defaultExpiryStr}) se o operador não informar outra.`,
+        `4. ATENÇÃO À QUANTIDADE: se o operador pedir mais de uma etiqueta ("duas", "três", "cinco", etc.), passe EXATAMENTE esse número inteiro em "quantidade" ao chamar "imprimir_etiqueta". Só envie quantidade=1 se pedir uma ou não mencionar quantidade.`,
+        `5. Assim que ouvir o pedido de etiqueta, chame "imprimir_etiqueta" IMEDIATAMENTE e confirme em uma frase curta dizendo a quantidade, o produto e a validade.`,
+        `ESTOQUE: quando "movimentar_estoque" retornar status "ambiguo", NUNCA adivinhe — pergunte claramente qual das opções o operador quer antes de executar.`,
+        `DESPEDIDA: quando o operador se despedir ("valeu", "obrigado", "tchau", "só isso", "encerrar"), dê uma despedida curtíssima e chame "encerrar_conversa".`,
       ].join("\n");
 
       const interaction = await ai.interactions.create({
@@ -271,17 +297,32 @@ export class LiveVoiceBridge {
           {
             type: "function",
             name: "imprimir_etiqueta",
-            description: "Envia uma ou mais etiquetas de validade/manipulação para a impressora térmica da estação.",
+            description: "Imprime imediatamente uma ou mais etiquetas de manipulação/validade. Manipulação é sempre hoje e validade padrão é +5 dias se omitida.",
             parameters: {
               type: "object",
               properties: {
-                produto: { type: "string", description: "Nome curto do alimento ou preparo." },
-                observacao: { type: "string", description: "Ex.: REFRIGERADO, CONGELADO." },
-                lote: { type: "string", description: "Lote se mencionado." },
-                validade: { type: "string", description: "Data no formato DD/MM/YYYY." },
-                copias: { type: "integer", description: "Quantidade de etiquetas (1 a 20)." },
+                produto: {
+                  type: "string",
+                  description: "Nome curto do alimento ou preparo (ex.: PEITO DE FRANGO, MOLHO VERDE).",
+                },
+                quantidade: {
+                  type: "integer",
+                  description: "Número EXATO de etiquetas pedidas pelo operador (1 a 20). Se pediu 'duas' envie 2, 'três' envie 3; se não falou quantidade, envie 1.",
+                },
+                validade_dias: {
+                  type: "integer",
+                  description: "Validade em dias a partir de hoje, SOMENTE se o operador informar (ex.: '3 dias' -> 3). Se não falar, omita (padrão automático: 5 dias).",
+                },
+                validade_data: {
+                  type: "string",
+                  description: "Data fixa de validade no formato DD/MM/YYYY, SOMENTE se o operador informar uma data exata. Se não falar, omita.",
+                },
+                observacao: {
+                  type: "string",
+                  description: "Observação curta SOMENTE se o operador mencionar (ex.: CONGELADO, REFRIGERADO).",
+                },
               },
-              required: ["produto"],
+              required: ["produto", "quantidade"],
             },
           },
           {
@@ -491,8 +532,18 @@ export class LiveVoiceBridge {
     const stock = this.getStockForTenant(agent.tenantId);
 
     if (name === "imprimir_etiqueta") {
+      console.log(`[LIVE TOOL] imprimir_etiqueta args=${JSON.stringify(args)}`);
       const produto = String(args.produto ?? "ETIQUETA").trim();
-      const copias = Math.max(1, Math.min(20, Math.round(Number(args.copias ?? 1) || 1)));
+      const rawQty = args.quantidade ?? args.copias ?? 1;
+      const copias = Math.max(1, Math.min(20, Math.round(Number(rawQty) || 1)));
+      const rawDays = Number(args.validade_dias ?? args.validadeDias);
+      const validadeDias =
+        Number.isFinite(rawDays) && rawDays >= 1 ? Math.round(rawDays) : undefined;
+      const validade = args.validade_data
+        ? String(args.validade_data)
+        : args.validade
+          ? String(args.validade)
+          : undefined;
       const job = await this.dispatchPrintJob({
         agent,
         tenantName,
@@ -501,15 +552,24 @@ export class LiveVoiceBridge {
         input: {
           produto,
           observacao: args.observacao ? String(args.observacao) : undefined,
-          lote: args.lote ? String(args.lote) : undefined,
-          validade: args.validade ? String(args.validade) : undefined,
+          validade,
+          validadeDias,
           copias,
         },
       });
       const summary = `Imprimindo ${job.copies}x ${job.title}`;
-      console.log(`[LIVE TOOL] imprimir_etiqueta -> ${summary} (#${job.jobId.slice(0, 8)})`);
+      console.log(
+        `[LIVE TOOL] imprimir_etiqueta -> ${summary} (MANIP ${job.manipulatedAt} | VAL ${job.expiry}) (#${job.jobId.slice(0, 8)})`
+      );
       this.sendJson(ws, { type: "voice.tool", name, summary });
-      return { status: "ok", jobId: job.jobId, produto: job.title, copias: job.copies };
+      return {
+        status: "ok",
+        jobId: job.jobId,
+        produto: job.title,
+        quantidade: job.copies,
+        manipulacao: job.manipulatedAt,
+        validade: job.expiry,
+      };
     }
 
     if (name === "consultar_estoque") {

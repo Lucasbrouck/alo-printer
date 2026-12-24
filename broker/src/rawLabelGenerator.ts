@@ -384,14 +384,21 @@ function renderLabelBitmap(
   y = bmp.drawWrappedText(label.title, pad, y, titleScale, innerW, 2, true);
   y += 4;
 
-  // Subtitle
+  // Manipulated / Batch / Expiry rows
   const metaScale = compact ? 1 : 2;
   if (label.subtitle) {
     bmp.drawText(label.subtitle, pad, y, metaScale, { maxWidth: innerW });
     y += 7 * metaScale + 6;
   }
 
-  // Batch / Expiry row
+  if (label.manipulatedAt) {
+    bmp.drawText(`MANIP: ${label.manipulatedAt}`, pad, y, metaScale, {
+      maxWidth: innerW,
+      bold: true,
+    });
+    y += 7 * metaScale + 6;
+  }
+
   const details: string[] = [];
   if (label.batch) details.push(`LOTE: ${label.batch}`);
   if (label.expiry) details.push(`VAL: ${label.expiry}`);
@@ -545,6 +552,10 @@ export function generateLabelTspl(
     y += 40;
     if (label.subtitle) {
       cmds.push(`TEXT 16,${y},"2",0,1,1,"${toTsplAscii(label.subtitle, 30)}"`);
+      y += 30;
+    }
+    if (label.manipulatedAt) {
+      cmds.push(`TEXT 16,${y},"2",0,1,1,"MANIP:${toTsplAscii(label.manipulatedAt, 16)}"`);
       y += 30;
     }
     const details: string[] = [];

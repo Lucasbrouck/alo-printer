@@ -50,6 +50,16 @@ export interface BrokerInstance {
   close(): Promise<void>;
 }
 
+function formatBrazilDateOffset(offsetDays = 0): string {
+  const dt = new Date(Date.now() + offsetDays * 86_400_000);
+  return new Intl.DateTimeFormat("pt-BR", {
+    timeZone: "America/Sao_Paulo",
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+  }).format(dt);
+}
+
 function getBaseUrl(req: Request, config: BrokerConfig): string {
   if (config.publicBaseUrl) {
     return config.publicBaseUrl.replace(/\/$/, "");
@@ -105,13 +115,37 @@ export function createBrokerServer(
     input: VoicePrintToolInput;
     reqHostHeader?: string;
     reqProto?: string;
-  }): Promise<{ jobId: string; copies: number; title: string }> => {
+  }): Promise<{
+    jobId: string;
+    copies: number;
+    title: string;
+    manipulatedAt: string;
+    expiry: string;
+  }> => {
     const { agent, tenantName, input, reqHostHeader, reqProto } = params;
+    const manipulatedAt = formatBrazilDateOffset(0);
+    let expiry: string;
+    const rawExpiry = input.validade?.trim();
+    if (rawExpiry && /\d{2}\/\d{2}\/\d{2,4}/.test(rawExpiry)) {
+      expiry = rawExpiry.slice(0, 20);
+    } else if (rawExpiry) {
+      expiry = rawExpiry.slice(0, 20);
+    } else if (
+      typeof input.validadeDias === "number" &&
+      Number.isFinite(input.validadeDias) &&
+      input.validadeDias >= 1
+    ) {
+      expiry = formatBrazilDateOffset(Math.min(365, Math.round(input.validadeDias)));
+    } else {
+      expiry = formatBrazilDateOffset(5);
+    }
+
     const labelParsed = LabelPayloadSchema.parse({
       title: input.produto.toUpperCase().slice(0, 36),
       subtitle: input.observacao ? input.observacao.slice(0, 60) : undefined,
       batch: input.lote ? input.lote.slice(0, 30) : undefined,
-      expiry: input.validade ? input.validade.slice(0, 20) : undefined,
+      manipulatedAt,
+      expiry,
       widthMm: 60,
       heightMm: 40,
     });
@@ -208,7 +242,7 @@ export function createBrokerServer(
       await wsGateway.publishJob(agent.agentId, msg);
     }
 
-    return { jobId, copies, title: labelParsed.title };
+    return { jobId, copies, title: labelParsed.title, manipulatedAt, expiry };
   };
 
   const liveVoiceBridge = new LiveVoiceBridge(

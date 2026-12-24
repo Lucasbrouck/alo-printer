@@ -108,8 +108,9 @@ export async function generateLabelPdf(
       y += metaSize + 3;
     }
 
-    // Batch / Expiry row
+    // Manipulated / Batch / Expiry row
     const details: string[] = [];
+    if (label.manipulatedAt) details.push(`MANIP: ${label.manipulatedAt}`);
     if (label.batch) details.push(`LOTE: ${label.batch}`);
     if (label.expiry) details.push(`VAL: ${label.expiry}`);
     if (details.length > 0) {

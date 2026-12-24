@@ -181,6 +181,7 @@ export const LabelPayloadSchema = z.object({
   subtitle: z.string().trim().max(80).optional(),
   sku: z.string().trim().max(40).optional(),
   batch: z.string().trim().max(40).optional(),
+  manipulatedAt: z.string().trim().max(30).optional(),
   expiry: z.string().trim().max(30).optional(),
   widthMm: z.number().min(20).max(210),
   heightMm: z.number().min(15).max(297),
