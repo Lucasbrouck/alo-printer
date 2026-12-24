@@ -30,6 +30,12 @@ export interface BrokerConfig {
   updaterPublicKeyPem: string;
   updaterPrivateKeyPem: string;
   ephemeralUpdaterKeys: boolean;
+  geminiApiKey?: string;
+  geminiModel: string;
+  geminiTtsModel: string;
+  geminiTtsVoice: string;
+  geminiLiveModel: string;
+  geminiLiveVoice: string;
 }
 
 function parseEncryptionKey(raw?: string): { key: Buffer; ephemeral: boolean } {
@@ -94,6 +100,12 @@ export function loadBrokerConfig(overrides: Partial<BrokerConfig> = {}): BrokerC
     updaterPublicKeyPem,
     updaterPrivateKeyPem,
     ephemeralUpdaterKeys,
+    geminiApiKey: process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || undefined,
+    geminiModel: process.env.GEMINI_MODEL || "gemini-helium",
+    geminiTtsModel: process.env.GEMINI_TTS_MODEL || "gemini-3.8-flash-lite-tts",
+    geminiTtsVoice: process.env.GEMINI_TTS_VOICE || "Kore",
+    geminiLiveModel: process.env.GEMINI_LIVE_MODEL || "gemini-live-1",
+    geminiLiveVoice: process.env.GEMINI_LIVE_VOICE || "Fola",
     ...overrides,
   };
 }

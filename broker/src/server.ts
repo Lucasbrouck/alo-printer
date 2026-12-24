@@ -19,6 +19,7 @@ import {
   verifyJwt,
 } from "./crypto.js";
 import { InMemoryEventBus, type EventBus } from "./eventBus.js";
+import { LiveVoiceBridge, type VoicePrintToolInput } from "./liveVoiceBridge.js";
 import { generateLabelPdf } from "./labelGenerator.js";
 import {
   generateLabelEscPos,
@@ -29,6 +30,7 @@ import { LocalEncryptedObjectStore, type ObjectStore } from "./objectStore.js";
 import { SlidingWindowRateLimiter } from "./rateLimit.js";
 import { ReleaseService, ReleaseUnavailableError } from "./releases.js";
 import { BrokerStore, type TenantRecord } from "./store.js";
+import { processVoiceCommand } from "./voiceAssistant.js";
 import { WsGateway } from "./wsGateway.js";
 
 interface AuthedRequest extends Request {
@@ -96,6 +98,125 @@ export function createBrokerServer(
   const server = http.createServer(app);
   const wsGateway = new WsGateway(server, store, eventBus, config.jwtSecret);
   const releaseService = new ReleaseService(config);
+
+  const dispatchVoicePrintJob = async (params: {
+    agent: NonNullable<ReturnType<BrokerStore["getAgent"]>>;
+    tenantName: string;
+    input: VoicePrintToolInput;
+    reqHostHeader?: string;
+    reqProto?: string;
+  }): Promise<{ jobId: string; copies: number; title: string }> => {
+    const { agent, tenantName, input, reqHostHeader, reqProto } = params;
+    const labelParsed = LabelPayloadSchema.parse({
+      title: input.produto.toUpperCase().slice(0, 36),
+      subtitle: input.observacao ? input.observacao.slice(0, 60) : undefined,
+      batch: input.lote ? input.lote.slice(0, 30) : undefined,
+      expiry: input.validade ? input.validade.slice(0, 20) : undefined,
+      widthMm: 60,
+      heightMm: 40,
+    });
+    const copies = Math.max(1, Math.min(20, Math.round(input.copias ?? 1)));
+    const effectivePrinterName =
+      agent.defaultLabelPrinter ??
+      agent.printers[0]?.name ??
+      "Impressora Dedicada (ESP32)";
+    const effectiveFormat: PrintFormat =
+      agent.supportedFormats?.includes("tspl") &&
+      agent.supportedFormats[0] === "tspl"
+        ? "tspl"
+        : "escpos";
+
+    const jobId = crypto.randomUUID();
+    const payloadBuffer =
+      effectiveFormat === "tspl"
+        ? generateLabelTspl(labelParsed, {
+            tenantName,
+            jobRef: jobId,
+            copies,
+          })
+        : generateLabelEscPos(labelParsed, {
+            tenantName,
+            jobRef: jobId,
+            copies,
+            mode: "gap",
+          });
+
+    const { sha256 } = await objectStore.put({
+      jobId,
+      tenantId: agent.tenantId,
+      agentId: agent.agentId,
+      data: payloadBuffer,
+      ttlMs: config.blobTtlMs,
+    });
+
+    const now = Date.now();
+    const jobExpiresAt = now + config.jobTtlMs;
+    const online = wsGateway.isAgentOnline(agent.agentId);
+
+    store.createJob({
+      jobId,
+      tenantId: agent.tenantId,
+      agentId: agent.agentId,
+      printerName: effectivePrinterName,
+      copies,
+      scaleMode: "noscale",
+      format: effectiveFormat,
+      sha256,
+      status: online ? "dispatched" : "queued",
+      title: labelParsed.title,
+      widthMm: labelParsed.widthMm,
+      heightMm: labelParsed.heightMm,
+      createdBy: "voice-assistant",
+      createdAt: now,
+      updatedAt: now,
+      expiresAt: jobExpiresAt,
+    });
+
+    store.audit({
+      tenantId: agent.tenantId,
+      actor: "voice-assistant",
+      action: online ? "VOICE_JOB_DISPATCHED" : "JOB_QUEUED_OFFLINE",
+      agentId: agent.agentId,
+      jobId,
+      meta: {
+        printerName: effectivePrinterName,
+        copies,
+        format: effectiveFormat,
+        title: labelParsed.title,
+      },
+    });
+
+    if (online) {
+      const expSec = Math.floor(Date.now() / 1000) + config.signedUrlTtlSec;
+      const sig = signBlobUrlParams(jobId, expSec, config.blobSigningSecret);
+      const baseUrl = config.publicBaseUrl
+        ? config.publicBaseUrl.replace(/\/$/, "")
+        : `${reqProto ?? "http"}://${reqHostHeader ?? `127.0.0.1:${config.port}`}`;
+      const downloadUrl = `${baseUrl}/api/blobs/${jobId}?exp=${expSec}&sig=${sig}`;
+
+      const msg: BrokerPrintJobMessage = {
+        type: "print.job",
+        jobId,
+        printerName: effectivePrinterName,
+        downloadUrl,
+        sha256,
+        copies,
+        scaleMode: "noscale",
+        format: effectiveFormat,
+        expiresAt: jobExpiresAt,
+      };
+      await wsGateway.publishJob(agent.agentId, msg);
+    }
+
+    return { jobId, copies, title: labelParsed.title };
+  };
+
+  const liveVoiceBridge = new LiveVoiceBridge(
+    server,
+    store,
+    config,
+    dispatchVoicePrintJob
+  );
 
   // Tenant auth middleware (demo header; replace with SaaS OIDC/JWT in production)
   const requireTenant = (
@@ -533,6 +654,109 @@ export function createBrokerServer(
     });
   });
 
+  // --- Voice Assistant (Alô Voice: WAV in -> Gemini -> Print Job + 16kHz PCM TTS out) ---
+  app.post(
+    "/api/agents/voice/command",
+    express.raw({ type: ["audio/wav", "application/octet-stream"], limit: "512kb" }),
+    async (req, res) => {
+      const authHeader = req.headers.authorization;
+      if (!authHeader || !authHeader.startsWith("Bearer ")) {
+        res.status(401).json({ error: "Missing agent Bearer token" });
+        return;
+      }
+      const claims = verifyJwt(
+        authHeader.slice("Bearer ".length).trim(),
+        config.jwtSecret
+      );
+      if (!claims) {
+        res.status(401).json({ error: "Invalid or expired agent token" });
+        return;
+      }
+
+      const agent = store.getAgent(claims.sub);
+      if (!agent || agent.revokedAt) {
+        res.status(403).json({ error: "Agent revoked or not found" });
+        return;
+      }
+
+      if (!config.geminiApiKey) {
+        res.status(503).json({ error: "GEMINI_API_KEY não configurada no Broker" });
+        return;
+      }
+
+      const wavAudio = req.body;
+      if (
+        !Buffer.isBuffer(wavAudio) ||
+        wavAudio.length < 44 ||
+        wavAudio.subarray(0, 4).toString("ascii") !== "RIFF"
+      ) {
+        res.status(400).json({ error: "Áudio WAV inválido" });
+        return;
+      }
+
+      const tenantName =
+        store.listDemoTenants().find((t) => t.tenantId === agent.tenantId)?.name ??
+        agent.label ??
+        "Alô Chefia";
+
+      try {
+        const result = await processVoiceCommand({
+          wavAudio,
+          tenantName,
+          config,
+        });
+
+        let createdJobId: string | undefined;
+        let createdCopies = 0;
+
+        if (result.intent === "print_label" && result.print) {
+          const reqProto =
+            (req.headers["x-forwarded-proto"] as string | undefined)?.split(",")[0]?.trim() ||
+            req.protocol ||
+            "http";
+          const created = await dispatchVoicePrintJob({
+            agent,
+            tenantName,
+            reqHostHeader: req.headers.host,
+            reqProto,
+            input: {
+              produto: result.print.title,
+              observacao: result.print.subtitle,
+              lote: result.print.batch,
+              validade: result.print.expiry,
+              copias: result.print.copies,
+            },
+          });
+          createdJobId = created.jobId;
+          createdCopies = created.copies;
+        }
+
+        res.setHeader("Content-Type", "audio/l16; rate=16000; channels=1");
+        res.setHeader("Cache-Control", "no-store");
+        res.setHeader("X-Alo-Intent", result.intent);
+        res.setHeader(
+          "X-Alo-Transcript",
+          encodeURIComponent(result.transcript.slice(0, 140))
+        );
+        res.setHeader(
+          "X-Alo-Reply",
+          encodeURIComponent(result.replyText.slice(0, 200))
+        );
+        if (createdJobId) {
+          res.setHeader("X-Alo-Job-Id", createdJobId);
+          res.setHeader("X-Alo-Copies", String(createdCopies));
+        }
+        res.setHeader("Content-Length", String(result.audioPcm16k.length));
+        res.status(200).send(result.audioPcm16k);
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : "Erro ao processar comando de voz";
+        console.error("[VOICE] Erro em /api/agents/voice/command:", msg);
+        res.status(502).json({ error: msg });
+      }
+    }
+  );
+
   app.post("/api/print-jobs", requireTenant, async (req: AuthedRequest, res) => {
     const parsed = CreatePrintJobRequestSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -830,6 +1054,7 @@ export function createBrokerServer(
       });
     },
     close(): Promise<void> {
+      liveVoiceBridge.close();
       wsGateway.close();
       objectStore.close();
       return new Promise((resolve) => {

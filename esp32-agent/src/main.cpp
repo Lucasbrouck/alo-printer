@@ -7,6 +7,7 @@
 #include "usb_printer.h"
 #include "wifi_portal.h"
 #include "broker_client.h"
+#include "voice_assistant.h"
 
 static AgentConfig agentCfg;
 static UiState uiState;
@@ -14,6 +15,7 @@ static UiState uiState;
 static bool btnLeftPrev = true;
 static uint32_t btnRightDownMs = 0;
 static bool btnRightActive = false;
+static bool btnRightHeldActionFired = false;
 static uint32_t lastWifiRetryMs = 0;
 static volatile bool usbStateDirty = false;
 
@@ -103,10 +105,12 @@ static void handleButtons() {
   if (btnRightNow == LOW) {
     if (!btnRightActive) {
       btnRightActive = true;
+      btnRightHeldActionFired = false;
       btnRightDownMs = millis();
     } else {
       uint32_t held = millis() - btnRightDownMs;
       if (held > 8000) {
+        btnRightHeldActionFired = true;
         Serial.println("[BTN2] Factory reset!");
         storageFactoryReset(agentCfg);
         uiState.view = UiView::ERROR;
@@ -116,12 +120,24 @@ static void handleButtons() {
         delay(800);
         ESP.restart();
       } else if (held > 3000 && !wifiPortalIsActive()) {
+        btnRightHeldActionFired = true;
         Serial.println("[BTN2] Abrindo portal Wi-Fi...");
         wifiPortalBegin(agentCfg, uiState, false);
       }
     }
-  } else {
+  } else if (btnRightActive) {
+    uint32_t held = millis() - btnRightDownMs;
+    bool fired = btnRightHeldActionFired;
     btnRightActive = false;
+    btnRightHeldActionFired = false;
+#if ALO_HAS_VOICE
+    if (!fired && held > 40 && held < 2500 && !wifiPortalIsActive()) {
+      voiceAssistantTriggerManual();
+    }
+#else
+    (void)held;
+    (void)fired;
+#endif
   }
 #else
   // Headless ESP32-S3 (single BOOT button on GPIO 0):
@@ -195,6 +211,7 @@ void setup() {
   }
 
   brokerClientBegin(agentCfg, uiState);
+  voiceAssistantBegin(agentCfg, uiState);
   syncUsbStateToUiAndBroker();
 }
 
@@ -217,6 +234,7 @@ void loop() {
 
   if (wifiOk) {
     brokerClientLoop();
+    voiceAssistantLoop();
   } else if (agentCfg.hasWifi() && agentCfg.isPaired() && millis() - lastWifiRetryMs >= 15000) {
     lastWifiRetryMs = millis();
     Serial.printf("[WIFI] Tentando reconectar em '%s'...\n", agentCfg.wifiSsid.c_str());

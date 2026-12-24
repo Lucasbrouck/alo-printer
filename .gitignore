@@ -14,3 +14,5 @@ tauri-app/src-tauri/resources/
 Thumbs.db
 esp32-agent/.pio/
 esp32-agent/include/secrets.h
+__pycache__/
+*.pyc

@@ -448,8 +448,11 @@ static void handleConnect() {
   String broker = webServer.arg("broker");
   broker.trim();
   while (broker.endsWith("/")) broker.remove(broker.length() - 1);
-  if (broker.length() > 0) {
+  if (broker.length() > 0 && broker != activeCfg->brokerUrl) {
+    Serial.printf("[PORTAL] URL do Broker alterada (%s -> %s); limpando pareamento antigo.\n",
+                  activeCfg->brokerUrl.c_str(), broker.c_str());
     activeCfg->brokerUrl = broker;
+    storageClearPairing(*activeCfg);
   }
 
   String fmt = webServer.arg("fmt");

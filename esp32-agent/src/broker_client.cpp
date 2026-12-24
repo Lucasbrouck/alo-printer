@@ -771,6 +771,160 @@ bool brokerClientIsOnline() {
   return wsConnected;
 }
 
+String brokerClientGetBaseUrl() {
+  if (!cfgPtr) return "";
+  String base = cfgPtr->brokerUrl;
+  base.trim();
+  while (base.endsWith("/")) base.remove(base.length() - 1);
+  return base;
+}
+
+String brokerClientGetAccessToken() {
+  if (!cfgPtr) return "";
+  return cfgPtr->accessToken;
+}
+
+static int hexVal(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+static String urlDecodeSimple(const String& encoded) {
+  String out;
+  out.reserve(encoded.length());
+  for (size_t i = 0; i < encoded.length(); i++) {
+    char c = encoded[i];
+    if (c == '%' && i + 2 < encoded.length()) {
+      int h1 = hexVal(encoded[i + 1]);
+      int h2 = hexVal(encoded[i + 2]);
+      if (h1 >= 0 && h2 >= 0) {
+        out += static_cast<char>((h1 << 4) | h2);
+        i += 2;
+        continue;
+      }
+    } else if (c == '+') {
+      out += ' ';
+      continue;
+    }
+    out += c;
+  }
+  return out;
+}
+
+bool brokerClientUploadVoiceWav(
+    const uint8_t* wavData,
+    size_t wavLen,
+    VoiceHttpCallback onPcmChunk,
+    void (*onHeadersReady)(const String& transcript, const String& reply),
+    String& outTranscript,
+    String& outReply,
+    String& outError) {
+  outTranscript = "";
+  outReply = "";
+  outError = "";
+
+  if (!cfgPtr || cfgPtr->accessToken.length() == 0 || WiFi.status() != WL_CONNECTED) {
+    outError = "Sem conexao com Broker";
+    return false;
+  }
+  if (!wavData || wavLen < 44) {
+    outError = "Audio invalido";
+    return false;
+  }
+
+  String base = cfgPtr->brokerUrl;
+  base.trim();
+  while (base.endsWith("/")) base.remove(base.length() - 1);
+  String url = base + "/api/agents/voice/command";
+
+  bool useTls = url.startsWith("https://");
+  HTTPClient http;
+  http.setTimeout(25000);
+
+  WiFiClient plainClient;
+  WiFiClientSecure tlsClient;
+  bool began = false;
+  if (useTls) {
+    tlsClient.setInsecure();
+    began = http.begin(tlsClient, url);
+  } else {
+    began = http.begin(plainClient, url);
+  }
+  if (!began) {
+    outError = "Falha HTTP ao conectar";
+    return false;
+  }
+
+  const char* headerKeys[] = {
+      "X-Alo-Intent",
+      "X-Alo-Transcript",
+      "X-Alo-Reply",
+      "X-Alo-Job-Id",
+      "X-Alo-Copies",
+  };
+  http.collectHeaders(headerKeys, 5);
+  http.addHeader("Content-Type", "audio/wav");
+  http.addHeader("Authorization", "Bearer " + cfgPtr->accessToken);
+
+  Serial.printf("[VOICE] Enviando WAV (%u bytes) para %s\n",
+                static_cast<unsigned>(wavLen), url.c_str());
+
+  int code = http.POST(const_cast<uint8_t*>(wavData), wavLen);
+  if (code != 200) {
+    String errBody = http.getString();
+    outError = "HTTP " + String(code);
+    Serial.printf("[VOICE] Erro HTTP %d: %s\n", code, errBody.c_str());
+    http.end();
+    return false;
+  }
+
+  outTranscript = urlDecodeSimple(http.header("X-Alo-Transcript"));
+  outReply = urlDecodeSimple(http.header("X-Alo-Reply"));
+  String intent = http.header("X-Alo-Intent");
+  String jobId = http.header("X-Alo-Job-Id");
+  Serial.printf("[VOICE] Intent=%s Job=%s Transcript='%s' Reply='%s'\n",
+                intent.c_str(), jobId.c_str(), outTranscript.c_str(), outReply.c_str());
+
+  if (onHeadersReady) {
+    onHeadersReady(outTranscript, outReply);
+  }
+
+  int contentLen = http.getSize();
+  WiFiClient* stream = http.getStreamPtr();
+  uint8_t chunkBuf[2048];
+  size_t totalRead = 0;
+  uint32_t lastByteMs = millis();
+
+  while (http.connected() && (contentLen < 0 || totalRead < static_cast<size_t>(contentLen))) {
+    size_t avail = stream->available();
+    if (avail == 0) {
+      if (millis() - lastByteMs > 4000) break;
+      delay(2);
+      continue;
+    }
+    size_t toRead = min(avail, sizeof(chunkBuf));
+    int n = stream->readBytes(chunkBuf, toRead);
+    if (n > 0) {
+      totalRead += static_cast<size_t>(n);
+      lastByteMs = millis();
+      if (onPcmChunk) {
+        onPcmChunk(chunkBuf, static_cast<size_t>(n));
+      }
+    }
+  }
+
+  http.end();
+  Serial.printf("[VOICE] Audio TTS reproduzido (%u bytes PCM)\n", static_cast<unsigned>(totalRead));
+
+  // Pump WebSocket immediately so any print.job dispatched by the broker is picked up fast
+  if (wsStarted) {
+    wsClient.loop();
+  }
+  return true;
+}
+
 void brokerClientLoop() {
   if (!cfgPtr || WiFi.status() != WL_CONNECTED) return;
 

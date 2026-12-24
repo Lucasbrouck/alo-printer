@@ -1317,4 +1317,153 @@ describe("Alô Printer — E2E Functional & Security Suite", () => {
       await fs.rm(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("20. Voice command endpoint enforces agent auth, GEMINI_API_KEY config, and WAV header", async () => {
+    const brokerNoKey = createBrokerServer({
+      port: 0,
+      host: "127.0.0.1",
+      geminiApiKey: undefined,
+    });
+    const brokerWithKey = createBrokerServer({
+      port: 0,
+      host: "127.0.0.1",
+      geminiApiKey: "dummy-test-key",
+    });
+
+    try {
+      const { baseUrl: urlNoKey } = await brokerNoKey.listen();
+      const { baseUrl: urlWithKey } = await brokerWithKey.listen();
+
+      // 1. Missing Bearer token -> 401
+      const unauthRes = await fetch(`${urlNoKey}/api/agents/voice/command`, {
+        method: "POST",
+        headers: { "Content-Type": "audio/wav" },
+        body: Buffer.from("not-a-wav"),
+      });
+      assert.equal(unauthRes.status, 401);
+
+      // Pair agent on brokerNoKey -> 503 when GEMINI_API_KEY is missing
+      const init1 = await fetch(`${urlNoKey}/api/agents/pair/init`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ hostname: "ESP32-VOICE-1", platform: "esp32-s3", version: "0.9.0" }),
+      });
+      const { deviceCode: dc1, userCode: uc1 } = (await init1.json()) as {
+        deviceCode: string;
+        userCode: string;
+      };
+      await fetch(`${urlNoKey}/api/agents/pair/approve`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Demo-Tenant-Token": MATRIZ_TOKEN },
+        body: JSON.stringify({ userCode: uc1, label: "LilyGO Voice" }),
+      });
+      const poll1 = await pollPairingOnce(urlNoKey, dc1);
+      assert.equal(poll1.status, "approved");
+
+      const noKeyRes = await fetch(`${urlNoKey}/api/agents/voice/command`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "audio/wav",
+          Authorization: `Bearer ${poll1.credentials.accessToken}`,
+        },
+        body: Buffer.alloc(64, 0),
+      });
+      assert.equal(noKeyRes.status, 503);
+
+      // Pair agent on brokerWithKey -> 400 on invalid WAV payload
+      const init2 = await fetch(`${urlWithKey}/api/agents/pair/init`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ hostname: "ESP32-VOICE-2", platform: "esp32-s3", version: "0.9.0" }),
+      });
+      const { deviceCode: dc2, userCode: uc2 } = (await init2.json()) as {
+        deviceCode: string;
+        userCode: string;
+      };
+      await fetch(`${urlWithKey}/api/agents/pair/approve`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Demo-Tenant-Token": MATRIZ_TOKEN },
+        body: JSON.stringify({ userCode: uc2, label: "LilyGO Voice 2" }),
+      });
+      const poll2 = await pollPairingOnce(urlWithKey, dc2);
+      assert.equal(poll2.status, "approved");
+
+      const badWavRes = await fetch(`${urlWithKey}/api/agents/voice/command`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "audio/wav",
+          Authorization: `Bearer ${poll2.credentials.accessToken}`,
+        },
+        body: Buffer.from("not-a-wav"),
+      });
+      assert.equal(badWavRes.status, 400);
+    } finally {
+      await brokerNoKey.close().catch(() => {});
+      await brokerWithKey.close().catch(() => {});
+    }
+  });
+
+  it("21. Realtime /ws/voice rejects unauthenticated upgrade (401) and missing GEMINI_API_KEY (503)", async () => {
+    const broker = createBrokerServer({
+      port: 0,
+      host: "127.0.0.1",
+      geminiApiKey: undefined,
+    });
+
+    try {
+      const { baseUrl } = await broker.listen();
+      const wsBase = baseUrl.replace(/^http/, "ws");
+
+      // 1. Missing Authorization header -> 401
+      const status1 = await new Promise<number>((resolve, reject) => {
+        const sock = new WebSocket(`${wsBase}/ws/voice`);
+        sock.once("unexpected-response", (_req, res) => {
+          resolve(res.statusCode ?? 0);
+          sock.terminate();
+        });
+        sock.once("open", () => {
+          sock.close();
+          reject(new Error("Should not have opened unauthenticated /ws/voice"));
+        });
+        sock.once("error", () => {});
+      });
+      assert.equal(status1, 401);
+
+      // 2. Valid agent JWT without GEMINI_API_KEY -> 503
+      const init = await fetch(`${baseUrl}/api/agents/pair/init`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ hostname: "ESP32-LIVE-1", platform: "esp32-s3", version: "0.9.0" }),
+      });
+      const { deviceCode, userCode } = (await init.json()) as {
+        deviceCode: string;
+        userCode: string;
+      };
+      await fetch(`${baseUrl}/api/agents/pair/approve`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Demo-Tenant-Token": MATRIZ_TOKEN },
+        body: JSON.stringify({ userCode, label: "LilyGO Live" }),
+      });
+      const poll = await pollPairingOnce(baseUrl, deviceCode);
+      assert.equal(poll.status, "approved");
+
+      const status2 = await new Promise<number>((resolve, reject) => {
+        const sock = new WebSocket(`${wsBase}/ws/voice`, {
+          headers: { Authorization: `Bearer ${poll.credentials.accessToken}` },
+        });
+        sock.once("unexpected-response", (_req, res) => {
+          resolve(res.statusCode ?? 0);
+          sock.terminate();
+        });
+        sock.once("open", () => {
+          sock.close();
+          reject(new Error("Should not have opened /ws/voice without GEMINI_API_KEY"));
+        });
+        sock.once("error", () => {});
+      });
+      assert.equal(status2, 503);
+    } finally {
+      await broker.close().catch(() => {});
+    }
+  });
 });

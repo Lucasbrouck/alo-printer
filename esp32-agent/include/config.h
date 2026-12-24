@@ -7,7 +7,7 @@
 #endif
 
 // Firmware identity reported to the Alô Printer Broker
-#define ALO_FW_VERSION "0.8.4-esp32"
+#define ALO_FW_VERSION "0.9.0-esp32"
 #define ALO_PLATFORM_NAME "esp32-s3"
 
 // Fixed dedicated printer name so the user NEVER needs to pick a printer in the SaaS
@@ -15,6 +15,32 @@
 
 #ifndef ALO_HAS_DISPLAY
 #define ALO_HAS_DISPLAY 1
+#endif
+
+#ifndef ALO_HAS_VOICE
+#define ALO_HAS_VOICE 0
+#endif
+
+// I2S audio pins for LilyGO T-Display-S3 Voice (verified free GPIOs)
+#if ALO_HAS_VOICE
+#define PIN_I2S_MIC_SCK  10
+#define PIN_I2S_MIC_WS   11
+#define PIN_I2S_MIC_SD   12
+#define PIN_I2S_SPK_BCLK 16
+#define PIN_I2S_SPK_LRC  17
+#define PIN_I2S_SPK_DIN  18
+
+#define ALO_VOICE_SAMPLE_RATE        16000
+#define ALO_VOICE_MAX_RECORD_MS      5500
+#define ALO_VOICE_MIN_RECORD_MS      800
+#define ALO_VOICE_SILENCE_STOP_MS    1200
+#define ALO_VOICE_VAD_RMS_THRESHOLD  350
+
+#define ALO_WAKEWORD_NAME            "Cibele"
+#define ALO_WAKEWORD_CUTOFF_U8       217   // 0.85 * 255 (manifest default 0.90; 0.85 boosts PT-BR recall to ~90.7% at 98.7% AUC)
+#define ALO_WAKEWORD_WINDOW_SIZE     5     // matches cibele.json sliding_window_size
+#define ALO_WAKEWORD_TENSOR_ARENA    49152 // 48 KB (manifest 32768 + esp-nn safety margin)
+#define ALO_WAKEWORD_VAR_ARENA       2048  // variable arena for 6 VAR_HANDLE ops (capacity 20)
 #endif
 
 // Hardware pins

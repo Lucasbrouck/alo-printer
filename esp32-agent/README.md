@@ -62,3 +62,42 @@ npm run dev:broker
 ```
 
 Depois, em "Opções avançadas" no portal do celular (ou em `include/secrets.h`), aponte a URL do Broker para `http://<IP_DO_PC>:4000`.
+
+---
+
+## Modo Voz (Alô Voice — "Alexa da Alô" na LilyGO T-Display-S3)
+
+Protótipo isolado no environment **`lilygo-t-display-s3-voice`** (`pioarduino` / Arduino-ESP32 v3.x + **microWakeWord `"Cibele"`** via TFLite Micro + `ESPMicroSpeechFeatures` + **Gemini Live Realtime `/ws/voice`**). Os targets de produção (`lilygo-t-display-s3` e `esp32-s3-devkitc-1`) continuam inalterados.
+
+### Pinagem I2S (100% livre na LilyGO T-Display-S3)
+
+| Módulo | Pino do Módulo | Pino LilyGO | Alimentação |
+| :--- | :--- | :--- | :--- |
+| **Microfone `INMP441`** (I2S0) | `SCK` / `WS` / `SD` | **GPIO 10** / **GPIO 11** / **GPIO 12** | `VDD` → **3V3**, `L/R` → **GND**, `GND` → **GND** |
+| **Amplificador `MAX98357A`** (I2S1) | `BCLK` / `LRC` / `DIN` | **GPIO 16** / **GPIO 17** / **GPIO 18** | `VIN` → **5V**, `GND` → **GND** *(alto-falante 4Ω 3W nos bornes +/-)* |
+
+> **Dica elétrica:** alimente a LilyGO e o `MAX98357A` na mesma fonte **5V ≥ 2A** e adicione um capacitor eletrolítico de **470µF–1000µF** nos 5V para o pico do alto-falante não derrubar o USB Host da impressora.
+
+### 1. Subir o Broker com Gemini API
+
+```powershell
+# No diretório raiz do projeto:
+$env:GEMINI_API_KEY = "SUA_CHAVE_AQUI"
+$ip = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.InterfaceAlias -notmatch "Loopback" } | Select-Object -First 1).IPAddress
+$env:PUBLIC_BASE_URL = "http://${ip}:4000"
+npm run dev:broker
+```
+
+*(Variáveis opcionais: `GEMINI_MODEL`, `GEMINI_TTS_MODEL`, `GEMINI_TTS_VOICE`, `GEMINI_LIVE_MODEL`, `GEMINI_LIVE_VOICE`.)*
+
+### 2. Compilar e gravar o firmware de voz (com Wake-Word `"Cibele"` embutido)
+
+O modelo **`cibele.tflite`** (~61 KB, treinado localmente em PT-BR via `wakeword-trainer/`) já vai embutido diretamente em [`include/wakeword_model.h`](include/wakeword_model.h) — **não é mais necessário gravar `srmodels.bin`**.
+
+```powershell
+cd "c:\Users\lucas\Downloads\Alô printer\esp32-agent"
+pio run -e lilygo-t-display-s3-voice
+pio run -e lilygo-t-display-s3-voice -t upload --upload-port COM11
+```
+
+> **Acionamento:** diga **`"Cibele"`** ou dê um **toque curto no botão B2 (GPIO 14)** para iniciar a sessão **Realtime `gemini-live-1`** (`/ws/voice`). Um novo toque curto em B2 encerra a sessão (*segurar 3s continua abrindo o portal Wi-Fi e segurar 8s faz factory reset*). A partição `esp_sr_16.csv` foi mantida apenas para preservar o offset da NVS (`0x9000`) e manter o Wi-Fi/Broker já salvos na placa.

@@ -48,6 +48,9 @@ export class WsGateway {
     head: Buffer
   ): void => {
     const reqUrl = new URL(req.url ?? "/", "http://localhost");
+    if (reqUrl.pathname === "/ws/voice") {
+      return; // Handled by LiveVoiceBridge
+    }
     if (reqUrl.pathname !== "/ws/agent") {
       rejectUpgrade(socket, "404 Not Found");
       return;

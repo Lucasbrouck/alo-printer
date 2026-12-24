@@ -24,6 +24,8 @@ static bool sameState(const UiState& a, const UiState& b) {
   return a.view == b.view &&
          a.wifiConnected == b.wifiConnected &&
          a.usbConnected == b.usbConnected &&
+         a.voiceReady == b.voiceReady &&
+         a.wakeWordActive == b.wakeWordActive &&
          a.wifiIp == b.wifiIp &&
          a.usbPrinterName == b.usbPrinterName &&
          a.formatLabel == b.formatLabel &&
@@ -32,6 +34,8 @@ static bool sameState(const UiState& a, const UiState& b) {
          a.statusLine == b.statusLine &&
          a.errorText == b.errorText &&
          a.activeJobShort == b.activeJobShort &&
+         a.voiceTranscript == b.voiceTranscript &&
+         a.voiceReply == b.voiceReply &&
          a.activeJobBytes == b.activeJobBytes &&
          a.printedCount == b.printedCount;
 }
@@ -222,7 +226,13 @@ void displayUiUpdate(const UiState& state, bool force) {
       tft.setTextColor(COL_MUTED, COL_CARD);
       tft.drawString("etiquetas", 290, 120, 1);
 
-      drawFooter("[B1] Teste USB", "Segure [B2] Wi-Fi");
+      if (state.wakeWordActive) {
+        drawFooter("Diga 'Cibele' | [B2] Falar", "[B1] Teste USB");
+      } else if (state.voiceReady) {
+        drawFooter("[B1] Teste USB", "[B2] Falar");
+      } else {
+        drawFooter("[B1] Teste USB", "Segure [B2] Wi-Fi");
+      }
       break;
     }
 
@@ -241,6 +251,71 @@ void displayUiUpdate(const UiState& state, bool force) {
       tft.drawString(detail, 158, 104, 2);
 
       drawFooter("Aguarde finalizar...", "SHA-256 OK");
+      break;
+    }
+
+    case UiView::VOICE_LISTENING: {
+      drawBrutalCard(14, 38, 288, 98, COL_GREEN_CTA);
+
+      tft.setTextDatum(MC_DATUM);
+      tft.setTextColor(COL_INK, COL_GREEN_CTA);
+      tft.drawString("OUVINDO...", 158, 72, 4);
+
+      tft.setTextColor(COL_ESTOQUE_INK, COL_GREEN_CTA);
+      tft.drawString("Fale o comando da etiqueta", 158, 108, 2);
+
+      drawFooter(state.wakeWordActive ? "Wake: Cibele | [B2] Encerrar" : "Gravando audio 16kHz", "Alo Voice");
+      break;
+    }
+
+    case UiView::VOICE_THINKING: {
+      drawBrutalCard(14, 38, 288, 98, COL_AMBER);
+
+      tft.setTextDatum(MC_DATUM);
+      tft.setTextColor(COL_INK, COL_AMBER);
+      tft.drawString("PENSANDO...", 158, 72, 4);
+
+      tft.setTextColor(COL_INK, COL_AMBER);
+      tft.drawString("Consultando Gemini Alo Chefia", 158, 108, 2);
+
+      drawFooter("Processando comando...", "Alo Voice");
+      break;
+    }
+
+    case UiView::VOICE_SPEAKING: {
+      drawBrutalCard(14, 36, 288, 102, COL_ESTOQUE_BG);
+
+      tft.setTextDatum(TC_DATUM);
+      tft.setTextColor(COL_ESTOQUE_INK, COL_ESTOQUE_BG);
+      tft.drawString("ALO CHEFIA", 158, 44, 2);
+
+      if (state.voiceTranscript.length() > 0) {
+        tft.setTextDatum(TC_DATUM);
+        tft.setTextColor(COL_MUTED, COL_ESTOQUE_BG);
+        tft.drawString(truncate("\"" + state.voiceTranscript + "\"", 42), 158, 66, 1);
+      }
+
+      // Simple 2-line wrap for spoken reply on 320px TFT
+      String reply = state.voiceReply.length() > 0 ? state.voiceReply : "Comando concluido!";
+      String line1 = reply;
+      String line2 = "";
+      if (reply.length() > 34) {
+        int split = reply.lastIndexOf(' ', 34);
+        if (split <= 0) split = 34;
+        line1 = reply.substring(0, split);
+        line2 = truncate(reply.substring(split + 1), 36);
+      }
+
+      tft.setTextDatum(MC_DATUM);
+      tft.setTextColor(COL_INK, COL_ESTOQUE_BG);
+      if (line2.length() > 0) {
+        tft.drawString(line1, 158, 94, 2);
+        tft.drawString(line2, 158, 114, 2);
+      } else {
+        tft.drawString(line1, 158, 102, 2);
+      }
+
+      drawFooter("Respondendo...", "Alo Voice");
       break;
     }
 
