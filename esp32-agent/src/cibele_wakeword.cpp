@@ -56,6 +56,7 @@ size_t gWindowIdx = 0;
 uint8_t gStrideStep = 0;
 int32_t gIgnoreWindows = -60;
 uint32_t gLastDebugMs = 0;
+volatile uint8_t gWakeCutoff = ALO_WAKEWORD_CUTOFF_U8;
 
 void resetDetectorState(int32_t ignoreCount) {
   if (gFrontendReady) {
@@ -151,7 +152,8 @@ void wakeWordTask(void* /*params*/) {
       gProbWindow[gWindowIdx] = prob;
       gWindowIdx = (gWindowIdx + 1) % ALO_WAKEWORD_WINDOW_SIZE;
 
-      if (prob < ALO_WAKEWORD_CUTOFF_U8 && gIgnoreWindows < 0) {
+      uint8_t cutoff = gWakeCutoff;
+      if (prob < cutoff && gIgnoreWindows < 0) {
         ++gIgnoreWindows;
       }
 
@@ -165,7 +167,7 @@ void wakeWordTask(void* /*params*/) {
       }
       float avgF = static_cast<float>(sum) / (ALO_WAKEWORD_WINDOW_SIZE * 255.0f);
       float probF = static_cast<float>(prob) / 255.0f;
-      float cutoffF = static_cast<float>(ALO_WAKEWORD_CUTOFF_U8) / 255.0f;
+      float cutoffF = static_cast<float>(cutoff) / 255.0f;
 
       if (prob >= 100 && (millis() - gLastDebugMs) >= 250) {
         gLastDebugMs = millis();
@@ -174,7 +176,7 @@ void wakeWordTask(void* /*params*/) {
       }
 
       if (gIgnoreWindows >= 0 &&
-          sum > static_cast<uint32_t>(ALO_WAKEWORD_CUTOFF_U8) * ALO_WAKEWORD_WINDOW_SIZE) {
+          sum > static_cast<uint32_t>(cutoff) * ALO_WAKEWORD_WINDOW_SIZE) {
         float maxF = static_cast<float>(maxProb) / 255.0f;
         Serial.printf("[WAKE] '%s' DETECTADA! avg=%.2f max=%.2f\n",
                       ALO_WAKEWORD_NAME, avgF, maxF);
@@ -359,6 +361,15 @@ void cibeleWakeWordResume() {
   if (!gEventGroup || !gWakeTask) return;
   xEventGroupClearBits(gEventGroup, BIT_PAUSE_REQ);
   xEventGroupSetBits(gEventGroup, BIT_RESUME_REQ);
+}
+
+void cibeleWakeWordSetCutoff(uint8_t cutoff) {
+  if (cutoff < 128) cutoff = 128;
+  if (cutoff > 250) cutoff = 250;
+  gWakeCutoff = cutoff;
+  Serial.printf("[WAKE] Cutoff atualizado remotamente para %u (%.2f)\n",
+                static_cast<unsigned>(cutoff),
+                static_cast<float>(cutoff) / 255.0f);
 }
 
 #endif  // ALO_HAS_VOICE

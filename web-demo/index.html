@@ -240,6 +240,54 @@
         </div>
       </section>
 
+      <!-- Card 3b: ESP32 OTA Updates -->
+      <section class="card full">
+        <div class="card-header">
+          <h2>Atualização OTA (ESP32 pela Internet)</h2>
+          <span class="pill success">SHA-256 + Rollback</span>
+        </div>
+        <p class="muted" style="margin-top:0">
+          Envie um novo <code>firmware.bin</code> para atualizar as placas dos clientes remotamente via HTTPS, sem cabo USB.
+        </p>
+        <form id="otaUploadForm" class="stack" style="margin-bottom:12px">
+          <div class="row">
+            <div class="field grow">
+              <label for="otaTarget">Modelo (Target)</label>
+              <select id="otaTarget" required>
+                <option value="lilygo-t-display-s3-voice">lilygo-t-display-s3-voice (Tela + Cibele)</option>
+                <option value="lilygo-t-display-s3">lilygo-t-display-s3 (Tela)</option>
+                <option value="esp32-s3-devkitc-1">esp32-s3-devkitc-1 (Headless / SuperMini)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="otaVersion">Versão</label>
+              <input id="otaVersion" type="text" placeholder="1.0.1-esp32" maxlength="40" required />
+            </div>
+            <div class="field">
+              <label for="otaChannel">Canal</label>
+              <select id="otaChannel">
+                <option value="stable" selected>stable</option>
+                <option value="beta">beta</option>
+              </select>
+            </div>
+            <div class="field grow">
+              <label for="otaFile">Arquivo firmware.bin</label>
+              <input id="otaFile" type="file" accept=".bin" required />
+            </div>
+          </div>
+          <div class="row" style="align-items:center">
+            <label style="display:flex;align-items:center;gap:6px;font-size:0.84rem;cursor:pointer">
+              <input id="otaRollout" type="checkbox" checked />
+              Atualizar placas online deste modelo agora
+            </label>
+            <button type="submit" class="btn primary">Publicar Firmware OTA</button>
+          </div>
+        </form>
+        <div id="esp32FirmwareList" class="audit-list">
+          <p class="empty">Nenhum firmware ESP32 publicado ainda.</p>
+        </div>
+      </section>
+
       <!-- Card 4: Jobs -->
       <section class="card">
         <div class="card-header">

@@ -76,6 +76,31 @@ export type EscposFeedMode = z.infer<typeof EscposFeedModeSchema>;
 export const TsplModeSchema = z.enum(["bitmap", "text"]);
 export type TsplMode = z.infer<typeof TsplModeSchema>;
 
+export const OtaChannelSchema = z.enum(["stable", "beta"]);
+export type OtaChannel = z.infer<typeof OtaChannelSchema>;
+
+export const DeviceConfigSchema = z.object({
+  printFormat: PrintFormatSchema.default("tspl"),
+  escposMode: EscposFeedModeSchema.default("gap"),
+  labelWidthMm: z.number().min(20).max(210).default(60),
+  labelHeightMm: z.number().min(15).max(297).default(40),
+  gapMm: z.number().min(0).max(20).default(3),
+  density: z.number().int().min(1).max(15).default(6),
+  speed: z.number().int().min(1).max(8).default(4),
+  tear: z.boolean().default(true),
+  tsplMode: TsplModeSchema.default("bitmap"),
+  defaultExpiryDays: z.number().int().min(1).max(365).default(5),
+  voiceEnabled: z.boolean().default(true),
+  wakeWordCutoff: z.number().min(0.5).max(0.98).default(0.85),
+  speakerGain: z.number().min(0.2).max(1.5).default(1.0),
+  voiceIdleTimeoutSec: z.number().int().min(5).max(120).default(15),
+  otaAutoUpdate: z.boolean().default(true),
+  otaChannel: OtaChannelSchema.default("stable"),
+});
+export type DeviceConfig = z.infer<typeof DeviceConfigSchema>;
+export const DeviceConfigPatchSchema = DeviceConfigSchema.partial();
+export type DeviceConfigPatch = z.infer<typeof DeviceConfigPatchSchema>;
+
 export const AgentHelloMessageSchema = z.object({
   type: z.literal("agent.hello"),
   version: z.string().min(1).max(40),
@@ -85,6 +110,7 @@ export const AgentHelloMessageSchema = z.object({
   printers: z.array(PrinterInfoSchema).max(200),
   defaultLabelPrinter: z.string().min(1).max(200).nullable().optional(),
   supportedFormats: z.array(PrintFormatSchema).min(1).max(10).optional(),
+  fwTarget: z.string().min(1).max(64).optional(),
   updateStatus: AgentUpdateStatusSchema.optional(),
 });
 
@@ -132,6 +158,12 @@ export const BrokerWelcomeMessageSchema = z.object({
   tenantId: z.string().min(1).max(100),
   label: z.string().min(1).max(120),
   serverTime: z.number().int().nonnegative(),
+  deviceConfig: DeviceConfigSchema.optional(),
+});
+
+export const BrokerAgentConfigMessageSchema = z.object({
+  type: z.literal("agent.config"),
+  config: DeviceConfigSchema,
 });
 
 export const BrokerPrintJobMessageSchema = z.object({
@@ -169,6 +201,7 @@ export const PongMessageSchema = z.object({
 export const BrokerToAgentMessageSchema = z.discriminatedUnion("type", [
   BrokerWelcomeMessageSchema,
   BrokerPrintJobMessageSchema,
+  BrokerAgentConfigMessageSchema,
   BrokerAgentRevokedMessageSchema,
   BrokerCheckUpdateMessageSchema,
   BrokerRestartAgentMessageSchema,

@@ -304,19 +304,10 @@ summary{color:var(--muted);font-size:.8rem;font-weight:700;cursor:pointer}
       <button type="button" class="pw-toggle" id="pwToggle">Mostrar</button>
     </div>
     <details>
-      <summary>Opções avançadas (opcional)</summary>
+      <summary>Suporte técnico (opcional)</summary>
       <label for="broker">URL do Broker</label>
       <input id="broker" name="broker" value=")HTML" + curBroker + R"HTML(">
-      <label for="fmt">Protocolo da impressora</label>
-      <select id="fmt" name="fmt">
-        <option value="escpos" )HTML" + selEscpos + R"HTML(>ESC/POS (Genérica / Cupom / Etiqueta)</option>
-        <option value="tspl" )HTML" + selTspl + R"HTML(>TSPL (4Barcode / Elgin L42 / Xprinter)</option>
-      </select>
-      <label for="emode">Avanço de papel (ESC/POS)</label>
-      <select id="emode" name="emode">
-        <option value="gap" )HTML" + selGap + R"HTML(>Etiqueta com GAP (GS FF)</option>
-        <option value="continuous" )HTML" + selCont + R"HTML(>Rolo contínuo / Cupom (corte)</option>
-      </select>
+      <p class="hint" style="margin-top:8px">Formato da impressora, tamanho da etiqueta, validade padrão, sensibilidade da Cibele e atualizações OTA são configurados automaticamente pela internet no painel Alô Chefia.</p>
     </details>
     <button type="submit" class="cta">Conectar impressora</button>
   </form>

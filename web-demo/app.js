@@ -41,6 +41,13 @@ const els = {
   agentsContainer: document.getElementById("agentsContainer"),
   jobsBody: document.getElementById("jobsBody"),
   auditList: document.getElementById("auditList"),
+  otaUploadForm: document.getElementById("otaUploadForm"),
+  otaTarget: document.getElementById("otaTarget"),
+  otaVersion: document.getElementById("otaVersion"),
+  otaChannel: document.getElementById("otaChannel"),
+  otaFile: document.getElementById("otaFile"),
+  otaRollout: document.getElementById("otaRollout"),
+  esp32FirmwareList: document.getElementById("esp32FirmwareList"),
 };
 
 let toastTimer = null;
@@ -288,7 +295,49 @@ function renderUpdateBadge(updateStatus) {
   return `<span class="badge up_to_date">Atualizado</span>`;
 }
 
+function defaultDeviceConfig(cfg) {
+  return {
+    printFormat: cfg?.printFormat || "tspl",
+    escposMode: cfg?.escposMode || "gap",
+    labelWidthMm: cfg?.labelWidthMm ?? 60,
+    labelHeightMm: cfg?.labelHeightMm ?? 40,
+    gapMm: cfg?.gapMm ?? 3,
+    density: cfg?.density ?? 6,
+    speed: cfg?.speed ?? 4,
+    tear: cfg?.tear ?? true,
+    tsplMode: cfg?.tsplMode || "bitmap",
+    defaultExpiryDays: cfg?.defaultExpiryDays ?? 5,
+    voiceEnabled: cfg?.voiceEnabled ?? true,
+    wakeWordCutoff: cfg?.wakeWordCutoff ?? 0.85,
+    speakerGain: cfg?.speakerGain ?? 1.0,
+    voiceIdleTimeoutSec: cfg?.voiceIdleTimeoutSec ?? 15,
+    otaAutoUpdate: cfg?.otaAutoUpdate ?? true,
+    otaChannel: cfg?.otaChannel || "stable",
+  };
+}
+
+function renderEsp32Firmwares(firmwares) {
+  if (!els.esp32FirmwareList) return;
+  if (!firmwares || firmwares.length === 0) {
+    els.esp32FirmwareList.innerHTML = `<p class="empty">Nenhum firmware ESP32 publicado ainda.</p>`;
+    return;
+  }
+  els.esp32FirmwareList.innerHTML = firmwares
+    .map(
+      (f) => `
+      <div class="audit-item">
+        <div>
+          <strong>${escapeHtml(f.target)}</strong> · <code>v${escapeHtml(f.version)}</code> · <span class="badge online">${escapeHtml(f.channel)}</span>
+          <div class="audit-meta">${formatBytes(f.size)} · SHA-256: <code>${escapeHtml(f.sha256.slice(0, 12))}...</code>${f.notes ? ` · ${escapeHtml(f.notes)}` : ""}</div>
+        </div>
+        <span class="audit-meta">${new Date(f.uploadedAt).toLocaleString("pt-BR")}</span>
+      </div>`
+    )
+    .join("");
+}
+
 function renderAgents(agents) {
+  if (state.openConfigAgentId) return;
   els.agentCount.textContent = `${agents.length} dispositivo${agents.length === 1 ? "" : "s"}`;
 
   if (agents.length === 0) {
@@ -314,7 +363,7 @@ function renderAgents(agents) {
             <span class="badge ${badgeClass}">${badgeText}</span>
           </div>
           <div class="muted" style="margin:0;font-size:0.76rem">
-            ${escapeHtml(a.hostname)} · ${escapeHtml(a.platform)} · v${escapeHtml(a.version)}${a.supportedFormats ? ` · ${escapeHtml(a.supportedFormats.join("/").toUpperCase())}` : ""}${a.claimCode ? ` · Código: <code>${escapeHtml(a.claimCode)}</code>` : ""}
+            ${escapeHtml(a.hostname)} · ${escapeHtml(a.platform)} · v${escapeHtml(a.version)}${a.fwTarget ? ` · ${escapeHtml(a.fwTarget)}` : ""}${a.supportedFormats ? ` · ${escapeHtml(a.supportedFormats.join("/").toUpperCase())}` : ""}${a.claimCode ? ` · Código: <code>${escapeHtml(a.claimCode)}</code>` : ""}
           </div>
           <div>${renderUpdateBadge(a.updateStatus)}</div>
           <div class="printer-tags">${printers || `<span class="empty">Aguardando lista...</span>`}</div>
@@ -322,15 +371,113 @@ function renderAgents(agents) {
             a.revokedAt
               ? `<div class="audit-meta">Motivo: ${escapeHtml(a.revokeReason || "revoked")}</div>`
               : `<div class="agent-actions">
+                  <button class="btn ghost mini" data-config-id="${escapeHtml(a.agentId)}">Configurar</button>
                   <button class="btn ghost mini" data-check-update-id="${escapeHtml(a.agentId)}">Checar Atualização</button>
                   <button class="btn ghost mini" data-restart-id="${escapeHtml(a.agentId)}">Reiniciar Agente</button>
                   <button class="btn danger" data-revoke-id="${escapeHtml(a.agentId)}">Desvincular (Liberar)</button>
-                </div>`
+                </div>
+                <div class="hidden" data-config-panel="${escapeHtml(a.agentId)}" style="margin-top:10px;padding:10px;border:1px solid rgba(255,255,255,0.12);border-radius:8px"></div>`
           }
         </div>
       `;
     })
     .join("");
+
+  for (const btn of els.agentsContainer.querySelectorAll("[data-config-id]")) {
+    btn.addEventListener("click", () => {
+      const agentId = btn.getAttribute("data-config-id");
+      const panel = els.agentsContainer.querySelector(`[data-config-panel="${agentId}"]`);
+      if (!panel) return;
+      if (!panel.classList.contains("hidden")) {
+        panel.classList.add("hidden");
+        state.openConfigAgentId = null;
+        return;
+      }
+      const agent = state.agents.find((x) => x.agentId === agentId);
+      const dc = defaultDeviceConfig(agent?.deviceConfig);
+      state.openConfigAgentId = agentId;
+      panel.classList.remove("hidden");
+      panel.innerHTML = `
+        <form class="stack" data-config-form="${escapeHtml(agentId)}">
+          <div class="row">
+            <div class="field">
+              <label>Formato</label>
+              <select name="printFormat">
+                <option value="tspl"${dc.printFormat === "tspl" ? " selected" : ""}>TSPL (Etiqueta)</option>
+                <option value="escpos"${dc.printFormat === "escpos" ? " selected" : ""}>ESC/POS</option>
+              </select>
+            </div>
+            <div class="field small"><label>Larg. (mm)</label><input name="labelWidthMm" type="number" min="20" max="210" value="${dc.labelWidthMm}" /></div>
+            <div class="field small"><label>Alt. (mm)</label><input name="labelHeightMm" type="number" min="15" max="297" value="${dc.labelHeightMm}" /></div>
+            <div class="field small"><label>Gap (mm)</label><input name="gapMm" type="number" step="0.5" min="0" max="20" value="${dc.gapMm}" /></div>
+            <div class="field small"><label>Calor (1-15)</label><input name="density" type="number" min="1" max="15" value="${dc.density}" /></div>
+            <div class="field small"><label>Veloc. (1-8)</label><input name="speed" type="number" min="1" max="8" value="${dc.speed}" /></div>
+          </div>
+          <div class="row">
+            <div class="field small"><label>Val. padrão (d)</label><input name="defaultExpiryDays" type="number" min="1" max="365" value="${dc.defaultExpiryDays}" /></div>
+            <div class="field small"><label>Timeout Cibele (s)</label><input name="voiceIdleTimeoutSec" type="number" min="5" max="120" value="${dc.voiceIdleTimeoutSec}" /></div>
+            <div class="field small"><label>Sensib. Cibele</label><input name="wakeWordCutoff" type="number" step="0.01" min="0.5" max="0.98" value="${dc.wakeWordCutoff}" /></div>
+            <div class="field small"><label>Volume (0.2-1.5)</label><input name="speakerGain" type="number" step="0.1" min="0.2" max="1.5" value="${dc.speakerGain}" /></div>
+            <div class="field">
+              <label>Canal OTA</label>
+              <select name="otaChannel">
+                <option value="stable"${dc.otaChannel === "stable" ? " selected" : ""}>stable</option>
+                <option value="beta"${dc.otaChannel === "beta" ? " selected" : ""}>beta</option>
+              </select>
+            </div>
+          </div>
+          <div class="row" style="align-items:center;gap:14px">
+            <label style="display:flex;align-items:center;gap:6px;font-size:0.8rem"><input name="tear" type="checkbox"${dc.tear ? " checked" : ""} /> Tear ON</label>
+            <label style="display:flex;align-items:center;gap:6px;font-size:0.8rem"><input name="voiceEnabled" type="checkbox"${dc.voiceEnabled ? " checked" : ""} /> Voz Cibele ativa</label>
+            <label style="display:flex;align-items:center;gap:6px;font-size:0.8rem"><input name="otaAutoUpdate" type="checkbox"${dc.otaAutoUpdate ? " checked" : ""} /> Auto-OTA</label>
+            <button type="submit" class="btn primary mini">Salvar na Nuvem</button>
+            <button type="button" class="btn ghost mini" data-config-cancel>Cancelar</button>
+          </div>
+        </form>
+      `;
+      panel.querySelector("[data-config-cancel]").addEventListener("click", () => {
+        state.openConfigAgentId = null;
+        renderAgents(state.agents);
+      });
+      panel.querySelector("form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.target);
+        const payload = {
+          printFormat: fd.get("printFormat"),
+          labelWidthMm: Number(fd.get("labelWidthMm")),
+          labelHeightMm: Number(fd.get("labelHeightMm")),
+          gapMm: Number(fd.get("gapMm")),
+          density: Number(fd.get("density")),
+          speed: Number(fd.get("speed")),
+          defaultExpiryDays: Number(fd.get("defaultExpiryDays")),
+          voiceIdleTimeoutSec: Number(fd.get("voiceIdleTimeoutSec")),
+          wakeWordCutoff: Number(fd.get("wakeWordCutoff")),
+          speakerGain: Number(fd.get("speakerGain")),
+          otaChannel: fd.get("otaChannel"),
+          tear: fd.get("tear") === "on",
+          voiceEnabled: fd.get("voiceEnabled") === "on",
+          otaAutoUpdate: fd.get("otaAutoUpdate") === "on",
+        };
+        const res = await apiFetch(`/api/agents/${agentId}/config`, {
+          method: "PATCH",
+          body: JSON.stringify(payload),
+        });
+        const body = await res.json().catch(() => ({}));
+        if (res.ok) {
+          state.openConfigAgentId = null;
+          showToast(
+            body.online
+              ? "Configuração salva e enviada ao vivo para o aparelho!"
+              : "Configuração salva na nuvem (será aplicada ao reconectar).",
+            "success"
+          );
+          await refreshDashboard();
+        } else {
+          showToast(body.error || "Erro ao salvar configuração.", "error");
+        }
+      });
+    });
+  }
 
   for (const btn of els.agentsContainer.querySelectorAll("[data-check-update-id]")) {
     btn.addEventListener("click", async () => {
@@ -433,11 +580,16 @@ function renderAudit(logs) {
 async function refreshDashboard() {
   if (!state.activeToken) return;
   try {
-    const [agentsRes, jobsRes, logsRes] = await Promise.all([
+    const [agentsRes, jobsRes, logsRes, fwRes] = await Promise.all([
       apiFetch("/api/agents"),
       apiFetch("/api/print-jobs"),
       apiFetch("/api/audit-logs"),
+      apiFetch("/api/firmware/esp32/list"),
     ]);
+    if (fwRes.ok) {
+      const fwData = await fwRes.json();
+      renderEsp32Firmwares(fwData.firmwares || []);
+    }
     if (agentsRes.ok) {
       const data = await agentsRes.json();
       state.agents = data.agents || [];
@@ -622,6 +774,42 @@ async function init() {
     setTimeout(() => URL.revokeObjectURL(url), 5000);
     showToast("PDF gerado no tamanho exato (fallback).", "success");
   });
+
+  if (els.otaUploadForm) {
+    els.otaUploadForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const file = els.otaFile?.files?.[0];
+      if (!file) {
+        showToast("Selecione um arquivo firmware.bin.", "error");
+        return;
+      }
+      const qs = new URLSearchParams({
+        target: els.otaTarget.value,
+        version: els.otaVersion.value.trim(),
+        channel: els.otaChannel.value,
+        rollout: els.otaRollout.checked ? "true" : "false",
+      });
+      const res = await fetch(`/api/firmware/esp32/upload?${qs.toString()}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Demo-Tenant-Token": state.activeToken,
+        },
+        body: file,
+      });
+      const body = await res.json().catch(() => ({}));
+      if (res.ok) {
+        showToast(
+          `Firmware v${body.firmware.version} publicado! (${body.notifiedAgents} placa(s) notificada(s))`,
+          "success"
+        );
+        els.otaUploadForm.reset();
+        await refreshDashboard();
+      } else {
+        showToast(body.error || "Erro ao publicar firmware OTA.", "error");
+      }
+    });
+  }
 
   await Promise.all([loadLatestRelease(), refreshDashboard()]);
   state.pollTimer = setInterval(refreshDashboard, 2000);

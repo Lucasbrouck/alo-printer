@@ -1,9 +1,13 @@
 import crypto from "node:crypto";
 import http from "node:http";
+import path from "node:path";
 import express, { type NextFunction, type Request, type Response } from "express";
 import {
   CreatePrintJobRequestSchema,
+  DeviceConfigPatchSchema,
+  DeviceConfigSchema,
   LabelPayloadSchema,
+  OtaChannelSchema,
   PairApproveRequestSchema,
   PairInitRequestSchema,
   PairPollRequestSchema,
@@ -19,6 +23,7 @@ import {
   verifyJwt,
 } from "./crypto.js";
 import { InMemoryEventBus, type EventBus } from "./eventBus.js";
+import { Esp32FirmwareStore } from "./esp32Firmware.js";
 import { LiveVoiceBridge, type VoicePrintToolInput } from "./liveVoiceBridge.js";
 import { generateLabelPdf } from "./labelGenerator.js";
 import {
@@ -83,6 +88,11 @@ export function createBrokerServer(
     config.stateFilePath
   );
   const objectStore = new LocalEncryptedObjectStore(config.blobEncryptionKey);
+  const esp32Firmware = new Esp32FirmwareStore(
+    config.stateFilePath
+      ? path.join(path.dirname(config.stateFilePath), "esp32-firmware")
+      : undefined
+  );
   const eventBus = new InMemoryEventBus();
   const printRateLimiter = new SlidingWindowRateLimiter(
     config.rateLimitMaxJobs,
@@ -123,6 +133,8 @@ export function createBrokerServer(
     expiry: string;
   }> => {
     const { agent, tenantName, input, reqHostHeader, reqProto } = params;
+    const dc = agent.deviceConfig;
+    const defaultExpiryDays = dc?.defaultExpiryDays ?? 5;
     const manipulatedAt = formatBrazilDateOffset(0);
     let expiry: string;
     const rawExpiry = input.validade?.trim();
@@ -137,7 +149,7 @@ export function createBrokerServer(
     ) {
       expiry = formatBrazilDateOffset(Math.min(365, Math.round(input.validadeDias)));
     } else {
-      expiry = formatBrazilDateOffset(5);
+      expiry = formatBrazilDateOffset(defaultExpiryDays);
     }
 
     const labelParsed = LabelPayloadSchema.parse({
@@ -146,8 +158,8 @@ export function createBrokerServer(
       batch: input.lote ? input.lote.slice(0, 30) : undefined,
       manipulatedAt,
       expiry,
-      widthMm: 60,
-      heightMm: 40,
+      widthMm: dc?.labelWidthMm ?? 60,
+      heightMm: dc?.labelHeightMm ?? 40,
     });
     const copies = Math.max(1, Math.min(20, Math.round(input.copias ?? 1)));
     const effectivePrinterName =
@@ -155,10 +167,12 @@ export function createBrokerServer(
       agent.printers[0]?.name ??
       "Impressora Dedicada (ESP32)";
     const effectiveFormat: PrintFormat =
-      agent.supportedFormats?.includes("tspl") &&
-      agent.supportedFormats[0] === "tspl"
-        ? "tspl"
-        : "escpos";
+      dc?.printFormat && dc.printFormat !== "pdf"
+        ? dc.printFormat
+        : agent.supportedFormats?.includes("tspl") &&
+            agent.supportedFormats[0] === "tspl"
+          ? "tspl"
+          : "escpos";
 
     const jobId = crypto.randomUUID();
     const payloadBuffer =
@@ -167,12 +181,17 @@ export function createBrokerServer(
             tenantName,
             jobRef: jobId,
             copies,
+            gapMm: dc?.gapMm,
+            density: dc?.density,
+            speed: dc?.speed,
+            tear: dc?.tear,
+            tsplMode: dc?.tsplMode,
           })
         : generateLabelEscPos(labelParsed, {
             tenantName,
             jobRef: jobId,
             copies,
-            mode: "gap",
+            mode: dc?.escposMode ?? "gap",
           });
 
     const { sha256 } = await objectStore.put({
@@ -580,6 +599,232 @@ export function createBrokerServer(
     res.json({ ok: true, online: wsGateway.isAgentOnline(agentId) });
   });
 
+  // --- Remote Cloud Device Configuration (minimal hardware setup) ---
+  app.get("/api/agents/:agentId/config", requireTenant, (req: AuthedRequest, res) => {
+    const agentId = String(req.params.agentId);
+    const agent = store.getAgent(agentId);
+    if (!agent) {
+      res.status(404).json({ error: "Agent not found" });
+      return;
+    }
+    if (agent.tenantId !== req.tenant!.tenantId) {
+      res.status(403).json({ error: "Forbidden: agent belongs to another tenant" });
+      return;
+    }
+    const configView = DeviceConfigSchema.parse(agent.deviceConfig ?? {});
+    res.json({ config: configView, customized: Boolean(agent.deviceConfig) });
+  });
+
+  app.patch("/api/agents/:agentId/config", requireTenant, async (req: AuthedRequest, res) => {
+    const agentId = String(req.params.agentId);
+    const tenant = req.tenant!;
+    const agent = store.getAgent(agentId);
+    if (!agent) {
+      res.status(404).json({ error: "Agent not found" });
+      return;
+    }
+    if (agent.tenantId !== tenant.tenantId) {
+      store.audit({
+        tenantId: tenant.tenantId,
+        actor: tenant.adminEmail,
+        action: "SECURITY_CROSS_TENANT_DENIED",
+        agentId,
+      });
+      res.status(403).json({ error: "Forbidden: agent belongs to another tenant" });
+      return;
+    }
+    if (agent.revokedAt) {
+      res.status(409).json({ error: "Agent has been revoked" });
+      return;
+    }
+    const parsed = DeviceConfigPatchSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "Configuração inválida", details: parsed.error.flatten() });
+      return;
+    }
+    const updated = store.updateAgentConfig(
+      agentId,
+      tenant.tenantId,
+      parsed.data,
+      tenant.adminEmail
+    );
+    if (!updated) {
+      res.status(404).json({ error: "Agent not found" });
+      return;
+    }
+    const online = wsGateway.isAgentOnline(agentId);
+    if (online) {
+      await wsGateway.publishConfig(agentId, updated.config);
+    }
+    res.json({ ok: true, config: updated.config, online });
+  });
+
+  // --- ESP32 OTA Firmware Distribution (Upload + Manifest + Download) ---
+  app.post(
+    "/api/firmware/esp32/upload",
+    requireTenant,
+    express.raw({ type: ["application/octet-stream"], limit: "4mb" }),
+    async (req: AuthedRequest, res) => {
+      const target = typeof req.query.target === "string" ? req.query.target.trim() : "";
+      const version = typeof req.query.version === "string" ? req.query.version.trim() : "";
+      const channelParsed = OtaChannelSchema.safeParse(
+        typeof req.query.channel === "string" ? req.query.channel : "stable"
+      );
+      const notes = typeof req.query.notes === "string" ? req.query.notes : undefined;
+      const rollout = String(req.query.rollout ?? "true") !== "false";
+
+      if (!channelParsed.success) {
+        res.status(400).json({ error: "Canal inválido (use 'stable' ou 'beta')" });
+        return;
+      }
+      if (!Buffer.isBuffer(req.body)) {
+        res.status(400).json({ error: "Envie o binário com Content-Type: application/octet-stream" });
+        return;
+      }
+
+      try {
+        const record = esp32Firmware.publish({
+          target,
+          channel: channelParsed.data,
+          version,
+          notes,
+          data: req.body,
+        });
+        store.audit({
+          tenantId: req.tenant!.tenantId,
+          actor: req.tenant!.adminEmail,
+          action: "ESP32_FIRMWARE_PUBLISHED",
+          meta: {
+            target: record.target,
+            channel: record.channel,
+            version: record.version,
+            size: record.size,
+          },
+        });
+
+        let notifiedAgents = 0;
+        if (rollout) {
+          const tenantAgents = store.listAgentsForTenant(req.tenant!.tenantId);
+          for (const a of tenantAgents) {
+            if (a.revokedAt) continue;
+            if (!wsGateway.isAgentOnline(a.agentId)) continue;
+            if (a.fwTarget !== record.target) continue;
+            const agentChannel = a.deviceConfig?.otaChannel ?? "stable";
+            if (agentChannel !== record.channel) continue;
+            await wsGateway.publishCheckUpdate(a.agentId);
+            notifiedAgents++;
+          }
+        }
+
+        res.status(201).json({ ok: true, firmware: record, notifiedAgents });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Erro ao publicar firmware ESP32";
+        res.status(400).json({ error: msg });
+      }
+    }
+  );
+
+  app.get("/api/firmware/esp32/list", requireTenant, (_req, res) => {
+    res.json({ firmwares: esp32Firmware.listAll() });
+  });
+
+  app.get("/api/agents/firmware/latest", (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      res.status(401).json({ error: "Missing agent Bearer token" });
+      return;
+    }
+    const claims = verifyJwt(
+      authHeader.slice("Bearer ".length).trim(),
+      config.jwtSecret
+    );
+    if (!claims) {
+      res.status(401).json({ error: "Invalid or expired agent token" });
+      return;
+    }
+    const agent = store.getAgent(claims.sub);
+    if (!agent || agent.tenantId !== claims.tid || agent.revokedAt) {
+      res.status(403).json({ error: "Agent revoked or not found" });
+      return;
+    }
+
+    const target =
+      (typeof req.query.target === "string" && req.query.target.trim()) ||
+      agent.fwTarget ||
+      "";
+    const channelParsed = OtaChannelSchema.safeParse(
+      (typeof req.query.channel === "string" && req.query.channel.trim()) ||
+        agent.deviceConfig?.otaChannel ||
+        "stable"
+    );
+    const channel = channelParsed.success ? channelParsed.data : "stable";
+
+    if (!target) {
+      res.json({ available: false, target: "", channel });
+      return;
+    }
+
+    const record = esp32Firmware.getLatest(target, channel);
+    if (!record) {
+      res.json({ available: false, target, channel });
+      return;
+    }
+
+    const baseUrl = getBaseUrl(req, config);
+    const downloadUrl = `${baseUrl}/api/agents/firmware/download/${encodeURIComponent(record.target)}/${encodeURIComponent(record.channel)}`;
+    res.setHeader("Cache-Control", "no-store");
+    res.json({
+      available: true,
+      target: record.target,
+      channel: record.channel,
+      version: record.version,
+      sha256: record.sha256,
+      size: record.size,
+      notes: record.notes,
+      downloadUrl,
+    });
+  });
+
+  app.get("/api/agents/firmware/download/:target/:channel", (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      res.status(401).json({ error: "Missing agent Bearer token" });
+      return;
+    }
+    const claims = verifyJwt(
+      authHeader.slice("Bearer ".length).trim(),
+      config.jwtSecret
+    );
+    if (!claims) {
+      res.status(401).json({ error: "Invalid or expired agent token" });
+      return;
+    }
+    const agent = store.getAgent(claims.sub);
+    if (!agent || agent.tenantId !== claims.tid || agent.revokedAt) {
+      res.status(403).json({ error: "Agent revoked or not found" });
+      return;
+    }
+
+    const target = String(req.params.target);
+    const channelParsed = OtaChannelSchema.safeParse(String(req.params.channel));
+    if (!channelParsed.success) {
+      res.status(400).json({ error: "Invalid channel" });
+      return;
+    }
+
+    const found = esp32Firmware.readBinary(target, channelParsed.data);
+    if (!found) {
+      res.status(404).json({ error: "Firmware not found" });
+      return;
+    }
+
+    res.setHeader("Content-Type", "application/octet-stream");
+    res.setHeader("Content-Length", String(found.data.length));
+    res.setHeader("X-Firmware-SHA256", found.record.sha256);
+    res.setHeader("Cache-Control", "no-store");
+    res.send(found.data);
+  });
+
   app.post("/api/agents/:agentId/calibrate-gap", requireTenant, async (req: AuthedRequest, res) => {
     const agentId = String(req.params.agentId);
     const tenant = req.tenant!;
@@ -865,12 +1110,16 @@ export function createBrokerServer(
       return;
     }
 
+    const dc = agent.deviceConfig;
     const jobId = crypto.randomUUID();
     const effectiveFormat: PrintFormat =
       format ??
-      (agent.supportedFormats?.length && !agent.supportedFormats.includes("pdf")
-        ? agent.supportedFormats[0]!
-        : "pdf");
+      (dc?.printFormat &&
+      (dc.printFormat !== "pdf" || agent.supportedFormats?.includes("pdf"))
+        ? dc.printFormat
+        : agent.supportedFormats?.length && !agent.supportedFormats.includes("pdf")
+          ? agent.supportedFormats[0]!
+          : "pdf");
 
     const payloadBuffer =
       effectiveFormat === "escpos"
@@ -878,18 +1127,18 @@ export function createBrokerServer(
             tenantName: tenant.name,
             jobRef: jobId,
             copies,
-            mode: escposMode ?? "gap",
+            mode: escposMode ?? dc?.escposMode ?? "gap",
           })
         : effectiveFormat === "tspl"
           ? generateLabelTspl(label, {
               tenantName: tenant.name,
               jobRef: jobId,
               copies,
-              gapMm,
-              density,
-              speed,
-              tear,
-              tsplMode,
+              gapMm: gapMm ?? dc?.gapMm,
+              density: density ?? dc?.density,
+              speed: speed ?? dc?.speed,
+              tear: tear ?? dc?.tear,
+              tsplMode: tsplMode ?? dc?.tsplMode,
             })
           : await generateLabelPdf(label, {
               tenantName: tenant.name,

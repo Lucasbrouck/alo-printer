@@ -7,6 +7,7 @@ import {
   WS_CLOSE_REVOKED,
   type BrokerPrintJobMessage,
   type BrokerToAgentMessage,
+  type DeviceConfig,
 } from "@alo-printer/shared";
 import { verifyJwt } from "./crypto.js";
 import type { EventBus } from "./eventBus.js";
@@ -127,6 +128,16 @@ export class WsGateway {
       })
     );
 
+    unsubscribers.push(
+      this.eventBus.subscribe(`agent:${agentId}:config`, (payload) => {
+        const config = payload as DeviceConfig;
+        this.send(ws, {
+          type: "agent.config",
+          config,
+        });
+      })
+    );
+
     const agent = this.store.getAgent(agentId);
     this.send(ws, {
       type: "broker.welcome",
@@ -134,6 +145,7 @@ export class WsGateway {
       tenantId,
       label: agent?.label ?? "Agent",
       serverTime: Date.now(),
+      ...(agent?.deviceConfig ? { deviceConfig: agent.deviceConfig } : {}),
     });
 
     this.store.audit({
@@ -167,6 +179,7 @@ export class WsGateway {
             printers: msg.printers,
             defaultLabelPrinter: msg.defaultLabelPrinter,
             supportedFormats: msg.supportedFormats,
+            fwTarget: msg.fwTarget,
             updateStatus: msg.updateStatus,
           });
           break;
@@ -291,6 +304,10 @@ export class WsGateway {
 
   async publishRestart(agentId: string, reason?: string): Promise<void> {
     await this.eventBus.publish(`agent:${agentId}:restart`, { reason });
+  }
+
+  async publishConfig(agentId: string, config: DeviceConfig): Promise<void> {
+    await this.eventBus.publish(`agent:${agentId}:config`, config);
   }
 
   close(): void {

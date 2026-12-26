@@ -242,12 +242,15 @@ export class LiveVoiceBridge {
       }
     };
 
-    const IDLE_TIMEOUT_MS = 15_000;
+    const freshAgent = this.store.getAgent(agent.agentId) ?? agent;
+    const idleTimeoutSec = freshAgent.deviceConfig?.voiceIdleTimeoutSec ?? 15;
+    const defaultExpiryDays = freshAgent.deviceConfig?.defaultExpiryDays ?? 5;
+    const IDLE_TIMEOUT_MS = idleTimeoutSec * 1000;
     const resetIdleTimer = () => {
       if (idleTimer) clearTimeout(idleTimer);
       idleTimer = setTimeout(() => {
         if (!closed && !modelSpeaking) {
-          console.log(`[LIVE] Timeout de inatividade (15s) (${agent.label}); encerrando sessao.`);
+          console.log(`[LIVE] Timeout de inatividade (${idleTimeoutSec}s) (${freshAgent.label}); encerrando sessao.`);
           cleanup("idle_timeout", true);
         } else if (!closed) {
           resetIdleTimer();
@@ -265,11 +268,11 @@ export class LiveVoiceBridge {
       });
 
       const todayStr = formatBrazilDateOffset(0);
-      const defaultExpiryStr = formatBrazilDateOffset(5);
+      const defaultExpiryStr = formatBrazilDateOffset(defaultExpiryDays);
 
       const systemInstruction = [
         `Você é a Cibele, assistente de voz da Alô Chefia na cozinha do restaurante "${tenantName}".`,
-        `Data e hora atuais (Brasília): ${formatBrazilNow()}. Hoje: ${todayStr}. Validade padrão (+5 dias): ${defaultExpiryStr}.`,
+        `Data e hora atuais (Brasília): ${formatBrazilNow()}. Hoje: ${todayStr}. Validade padrão (+${defaultExpiryDays} dias): ${defaultExpiryStr}.`,
         `Fale SEMPRE em português brasileiro natural, rápida e objetiva (no máximo 1 frase curta por resposta).`,
         `Você pode:`,
         `- Imprimir etiquetas de validade/manipulação usando a ferramenta "imprimir_etiqueta".`,
@@ -278,7 +281,7 @@ export class LiveVoiceBridge {
         `REGRAS DE ETIQUETA (SIGA À RISCA):`,
         `1. A ÚNICA informação obrigatória que o operador precisa dizer é o NOME DO PRODUTO.`,
         `2. NUNCA peça lote, observação, data de manipulação ou validade. Só pergunte se o operador não informou o produto.`,
-        `3. Data de manipulação é SEMPRE hoje (${todayStr}). Data de validade é SEMPRE +5 dias (${defaultExpiryStr}) se o operador não informar outra.`,
+        `3. Data de manipulação é SEMPRE hoje (${todayStr}). Data de validade é SEMPRE +${defaultExpiryDays} dias (${defaultExpiryStr}) se o operador não informar outra.`,
         `4. ATENÇÃO À QUANTIDADE: se o operador pedir mais de uma etiqueta ("duas", "três", "cinco", etc.), passe EXATAMENTE esse número inteiro em "quantidade" ao chamar "imprimir_etiqueta". Só envie quantidade=1 se pedir uma ou não mencionar quantidade.`,
         `5. Assim que ouvir o pedido de etiqueta, chame "imprimir_etiqueta" IMEDIATAMENTE e confirme em uma frase curta dizendo a quantidade, o produto e a validade.`,
         `ESTOQUE: quando "movimentar_estoque" retornar status "ambiguo", NUNCA adivinhe — pergunte claramente qual das opções o operador quer antes de executar.`,
@@ -487,7 +490,7 @@ export class LiveVoiceBridge {
             const result = await this.executeTool({
               name: ev.name,
               args,
-              agent,
+              agent: freshAgent,
               tenantName,
               reqHostHeader,
               reqProto,

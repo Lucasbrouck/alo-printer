@@ -23,6 +23,8 @@ static WebSocketsClient voiceWs;
 
 static bool voiceInitialized = false;
 static bool srActive = false;
+static volatile bool voiceEnabledCfg = true;
+static volatile float gSpeakerGain = 1.0f;
 static volatile bool voiceBusy = false;
 static volatile bool wakeTriggered = false;
 static volatile bool manualTriggered = false;
@@ -147,7 +149,19 @@ static void handleVoiceWsEvent(WStype_t type, uint8_t* payload, size_t length) {
     case WStype_BIN: {
       if (!payload || length < 2) break;
       liveModelSpeaking = true;
-      i2sSpk.write(payload, length & ~static_cast<size_t>(1));
+      size_t alignedLen = length & ~static_cast<size_t>(1);
+      float gain = gSpeakerGain;
+      if (fabsf(gain - 1.0f) > 0.01f) {
+        int16_t* samples = reinterpret_cast<int16_t*>(payload);
+        size_t count = alignedLen / 2;
+        for (size_t i = 0; i < count; ++i) {
+          float scaled = static_cast<float>(samples[i]) * gain;
+          if (scaled > 32767.0f) scaled = 32767.0f;
+          else if (scaled < -32768.0f) scaled = -32768.0f;
+          samples[i] = static_cast<int16_t>(scaled);
+        }
+      }
+      i2sSpk.write(payload, alignedLen);
       lastSpkWriteMs = millis();
       break;
     }
@@ -326,7 +340,7 @@ static void runRealtimeSession() {
   playSilenceMs(80);
   playEndChime();
 
-  if (srActive) {
+  if (srActive && voiceEnabledCfg) {
     cibeleWakeWordResume();
   }
 
@@ -395,7 +409,7 @@ void voiceAssistantBegin(AgentConfig& cfg, UiState& ui) {
 }
 
 void voiceAssistantTriggerManual() {
-  if (!voiceInitialized) return;
+  if (!voiceInitialized || !voiceEnabledCfg) return;
   if (voiceBusy) {
     cancelLiveRequested = true;
     return;
@@ -403,8 +417,50 @@ void voiceAssistantTriggerManual() {
   manualTriggered = true;
 }
 
+bool voiceAssistantIsBusy() {
+  return voiceBusy;
+}
+
+void voiceAssistantApplyConfig(bool enabled, float wakeCutoff, float spkGain) {
+  if (spkGain < 0.2f) spkGain = 0.2f;
+  if (spkGain > 1.5f) spkGain = 1.5f;
+  gSpeakerGain = spkGain;
+
+  if (wakeCutoff < 0.5f) wakeCutoff = 0.5f;
+  if (wakeCutoff > 0.98f) wakeCutoff = 0.98f;
+  cibeleWakeWordSetCutoff(static_cast<uint8_t>(roundf(wakeCutoff * 255.0f)));
+
+  bool wasEnabled = voiceEnabledCfg;
+  voiceEnabledCfg = enabled;
+  if (voiceUi) {
+    voiceUi->wakeWordActive = (srActive && enabled);
+    displayUiUpdate(*voiceUi, true);
+  }
+  if (srActive && !voiceBusy) {
+    if (wasEnabled && !enabled) {
+      cibeleWakeWordPause();
+      Serial.println("[VOICE] Voz desativada remotamente.");
+    } else if (!wasEnabled && enabled) {
+      cibeleWakeWordResume();
+      Serial.println("[VOICE] Voz reativada remotamente.");
+    }
+  }
+}
+
+void voiceAssistantPauseForOta() {
+  if (srActive && !voiceBusy) {
+    cibeleWakeWordPause();
+  }
+}
+
+void voiceAssistantResumeAfterOta() {
+  if (srActive && voiceEnabledCfg && !voiceBusy) {
+    cibeleWakeWordResume();
+  }
+}
+
 void voiceAssistantLoop() {
-  if (!voiceInitialized || voiceBusy) return;
+  if (!voiceInitialized || voiceBusy || !voiceEnabledCfg) return;
   if (!wakeTriggered && !manualTriggered) return;
 
   if (millis() - lastVoiceEndMs < 700) {
@@ -429,5 +485,9 @@ void voiceAssistantLoop() {
 void voiceAssistantBegin(AgentConfig& /*cfg*/, UiState& /*ui*/) {}
 void voiceAssistantLoop() {}
 void voiceAssistantTriggerManual() {}
+bool voiceAssistantIsBusy() { return false; }
+void voiceAssistantApplyConfig(bool /*enabled*/, float /*wakeCutoff*/, float /*spkGain*/) {}
+void voiceAssistantPauseForOta() {}
+void voiceAssistantResumeAfterOta() {}
 
 #endif // ALO_HAS_VOICE

@@ -11,4 +11,5 @@ typedef void (*CibeleWakeCallback)();
 bool cibeleWakeWordBegin(I2SClass& mic, CibeleWakeCallback cb);
 void cibeleWakeWordPause();
 void cibeleWakeWordResume();
+void cibeleWakeWordSetCutoff(uint8_t cutoff);
 #endif

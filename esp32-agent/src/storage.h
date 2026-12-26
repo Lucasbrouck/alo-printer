@@ -9,6 +9,13 @@ struct AgentConfig {
   String preferredFormat; // "escpos" or "tspl"
   String escposMode;      // "gap" or "continuous"
 
+  // Cloud-synced runtime settings (pushed live from the Broker)
+  bool voiceEnabled = true;
+  float wakeWordCutoff = 0.85f;
+  float speakerGain = 1.0f;
+  bool otaAutoUpdate = true;
+  String otaChannel = "stable";
+
   // Persistent pairing code generated locally before Wi-Fi connects (cleared once paired)
   String setupCode;
 

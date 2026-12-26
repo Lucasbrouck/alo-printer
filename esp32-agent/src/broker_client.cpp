@@ -1,6 +1,8 @@
 #include "broker_client.h"
 #include "config.h"
+#include "ota_updater.h"
 #include "usb_printer.h"
+#include "voice_assistant.h"
 
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
@@ -44,6 +46,10 @@ static uint32_t lastRefreshAttemptMs = 0;
 static bool wsStarted = false;
 static bool wsConnected = false;
 static bool printerUpdatePending = false;
+static bool otaCheckPending = false;
+static bool otaBootChecked = false;
+static uint32_t wsConnectedAtMs = 0;
+static uint32_t lastOtaCheckMs = 0;
 static PendingPrintJob pendingJob;
 
 static String getHostname() {
@@ -143,6 +149,7 @@ static void sendAgentHello() {
   doc["hostname"] = getHostname();
   doc["platform"] = ALO_PLATFORM_NAME;
   doc["arch"] = "xtensa-lx7";
+  doc["fwTarget"] = ALO_FW_TARGET;
 
   JsonArray formats = doc["supportedFormats"].to<JsonArray>();
   if (cfgPtr->preferredFormat == "tspl") {
@@ -202,6 +209,83 @@ static void sendJobStatus(const String& jobId, const char* status, const String&
   wsClient.sendTXT(out);
 }
 
+static void sendUpdateStatus(const char* state, const String& stagedVersion, const String& error) {
+  if (!wsConnected) return;
+  JsonDocument doc;
+  doc["type"] = "agent.update_status";
+  JsonObject st = doc["updateStatus"].to<JsonObject>();
+  st["state"] = state;
+  st["currentVersion"] = ALO_FW_VERSION;
+  if (stagedVersion.length() > 0) {
+    st["stagedVersion"] = stagedVersion;
+  }
+  if (error.length() > 0) {
+    st["error"] = error;
+  }
+  int64_t nowMs = currentEpochMs();
+  if (nowMs > 0) {
+    st["lastCheckedAt"] = nowMs;
+  }
+  String out;
+  serializeJson(doc, out);
+  wsClient.sendTXT(out);
+}
+
+static void applyRemoteDeviceConfig(JsonVariantConst cfgObj) {
+  if (!cfgPtr || !cfgObj.is<JsonObjectConst>()) return;
+  bool nvsChanged = false;
+
+  if (cfgObj["printFormat"].is<const char*>()) {
+    String fmt = String(cfgObj["printFormat"].as<const char*>());
+    if ((fmt == "tspl" || fmt == "escpos") && fmt != cfgPtr->preferredFormat) {
+      cfgPtr->preferredFormat = fmt;
+      nvsChanged = true;
+    }
+  }
+  if (cfgObj["escposMode"].is<const char*>()) {
+    String em = String(cfgObj["escposMode"].as<const char*>());
+    if ((em == "gap" || em == "continuous") && em != cfgPtr->escposMode) {
+      cfgPtr->escposMode = em;
+      nvsChanged = true;
+    }
+  }
+  if (cfgObj["voiceEnabled"].is<bool>()) {
+    cfgPtr->voiceEnabled = cfgObj["voiceEnabled"].as<bool>();
+  }
+  if (cfgObj["wakeWordCutoff"].is<float>() || cfgObj["wakeWordCutoff"].is<double>()) {
+    cfgPtr->wakeWordCutoff = cfgObj["wakeWordCutoff"].as<float>();
+  }
+  if (cfgObj["speakerGain"].is<float>() || cfgObj["speakerGain"].is<double>()) {
+    cfgPtr->speakerGain = cfgObj["speakerGain"].as<float>();
+  }
+  if (cfgObj["otaAutoUpdate"].is<bool>()) {
+    cfgPtr->otaAutoUpdate = cfgObj["otaAutoUpdate"].as<bool>();
+  }
+  if (cfgObj["otaChannel"].is<const char*>()) {
+    String ch = String(cfgObj["otaChannel"].as<const char*>());
+    if (ch == "stable" || ch == "beta") {
+      cfgPtr->otaChannel = ch;
+    }
+  }
+
+  if (nvsChanged) {
+    storageSaveWifi(*cfgPtr);
+    sendAgentHello();
+  }
+  if (uiPtr) {
+    uiPtr->formatLabel = (cfgPtr->preferredFormat == "tspl") ? "TSPL" : "ESC/POS";
+    displayUiUpdate(*uiPtr, true);
+  }
+  voiceAssistantApplyConfig(cfgPtr->voiceEnabled, cfgPtr->wakeWordCutoff, cfgPtr->speakerGain);
+  Serial.printf("[CFG] Config remota aplicada: fmt=%s voz=%d cutoff=%.2f gain=%.2f ota=%d/%s\n",
+                cfgPtr->preferredFormat.c_str(),
+                cfgPtr->voiceEnabled ? 1 : 0,
+                cfgPtr->wakeWordCutoff,
+                cfgPtr->speakerGain,
+                cfgPtr->otaAutoUpdate ? 1 : 0,
+                cfgPtr->otaChannel.c_str());
+}
+
 static void handleIncomingWsMessage(const uint8_t* payload, size_t length) {
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, payload, length);
@@ -219,7 +303,23 @@ static void handleIncomingWsMessage(const uint8_t* payload, size_t length) {
       uiPtr->statusLine = "Pronto para imprimir";
       displayUiUpdate(*uiPtr);
     }
+    wsConnectedAtMs = millis();
+    otaMarkBootValidOnce();
     sendAgentHello();
+    if (doc["deviceConfig"].is<JsonObjectConst>()) {
+      applyRemoteDeviceConfig(doc["deviceConfig"]);
+    }
+    return;
+  }
+
+  if (strcmp(type, "agent.config") == 0) {
+    applyRemoteDeviceConfig(doc["config"]);
+    return;
+  }
+
+  if (strcmp(type, "agent.check_update") == 0) {
+    Serial.println("[OTA] Checagem remota solicitada pelo painel.");
+    otaCheckPending = true;
     return;
   }
 
@@ -993,6 +1093,18 @@ void brokerClientLoop() {
 
     if (pendingJob.active) {
       processPendingJob();
+    } else if (!voiceAssistantIsBusy() && uiPtr) {
+      bool bootDue = cfgPtr->otaAutoUpdate && !otaBootChecked &&
+                     wsConnectedAtMs > 0 &&
+                     (millis() - wsConnectedAtMs) >= ALO_OTA_BOOT_CHECK_DELAY_MS;
+      bool periodicDue = cfgPtr->otaAutoUpdate && otaBootChecked &&
+                         (millis() - lastOtaCheckMs) >= ALO_OTA_CHECK_INTERVAL_MS;
+      if (otaCheckPending || bootDue || periodicDue) {
+        otaCheckPending = false;
+        otaBootChecked = true;
+        lastOtaCheckMs = millis();
+        otaCheckAndApply(*cfgPtr, *uiPtr, sendUpdateStatus);
+      }
     }
   } else if (wsStarted && millis() - lastReconnectMs > 25000) {
     // Rotate token once if repeated WS reconnects stall (e.g., expired JWT after reboot)

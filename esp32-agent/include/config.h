@@ -7,8 +7,16 @@
 #endif
 
 // Firmware identity reported to the Alô Printer Broker
-#define ALO_FW_VERSION "0.9.0-esp32"
+#define ALO_FW_VERSION "1.0.0-esp32"
 #define ALO_PLATFORM_NAME "esp32-s3"
+
+#ifndef ALO_FW_TARGET
+#define ALO_FW_TARGET "esp32-s3"
+#endif
+
+// OTA polling intervals (first check runs shortly after WS connects)
+#define ALO_OTA_BOOT_CHECK_DELAY_MS 25000
+#define ALO_OTA_CHECK_INTERVAL_MS   (6UL * 60UL * 60UL * 1000UL)
 
 // Fixed dedicated printer name so the user NEVER needs to pick a printer in the SaaS
 #define ALO_DEDICATED_PRINTER_NAME "Impressora Dedicada (ESP32)"
@@ -71,7 +79,7 @@
 #endif
 
 #ifndef ALO_DEFAULT_FORMAT
-#define ALO_DEFAULT_FORMAT "escpos"
+#define ALO_DEFAULT_FORMAT "tspl"
 #endif
 
 #ifndef ALO_DEFAULT_ESCPOS_MODE

@@ -1,12 +1,15 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type {
-  AgentUpdateStatus,
-  JobStatusValue,
-  PrintFormat,
-  PrinterInfo,
-  ScaleMode,
+import {
+  DeviceConfigSchema,
+  type AgentUpdateStatus,
+  type DeviceConfig,
+  type DeviceConfigPatch,
+  type JobStatusValue,
+  type PrintFormat,
+  type PrinterInfo,
+  type ScaleMode,
 } from "@alo-printer/shared";
 import {
   generateOpaqueToken,
@@ -60,6 +63,8 @@ export interface AgentRecord {
   printers: PrinterInfo[];
   defaultLabelPrinter?: string | null;
   supportedFormats?: PrintFormat[];
+  fwTarget?: string;
+  deviceConfig?: DeviceConfig;
   updateStatus?: AgentUpdateStatus;
   online: boolean;
   createdAt: number;
@@ -667,6 +672,7 @@ export class BrokerStore {
       printers: PrinterInfo[];
       defaultLabelPrinter?: string | null;
       supportedFormats?: PrintFormat[];
+      fwTarget?: string;
       updateStatus?: AgentUpdateStatus;
     }
   ): void {
@@ -682,12 +688,50 @@ export class BrokerStore {
     if (info.supportedFormats !== undefined) {
       agent.supportedFormats = info.supportedFormats;
     }
+    if (info.fwTarget !== undefined) {
+      agent.fwTarget = info.fwTarget;
+    }
     if (info.updateStatus) {
       agent.updateStatus = info.updateStatus;
     }
     agent.lastSeenAt = Date.now();
     agent.online = true;
     this.persistToDisk();
+  }
+
+  updateAgentConfig(
+    agentId: string,
+    tenantId: string,
+    patch: DeviceConfigPatch,
+    actor: string
+  ): { agent: AgentRecord; config: DeviceConfig } | null {
+    const agent = this.agents.get(agentId);
+    if (!agent || agent.tenantId !== tenantId || agent.revokedAt) {
+      return null;
+    }
+    const merged = DeviceConfigSchema.parse({
+      ...(agent.deviceConfig ?? {}),
+      ...patch,
+    });
+    agent.deviceConfig = merged;
+    agent.lastSeenAt = Date.now();
+    this.audit({
+      tenantId,
+      actor,
+      action: "AGENT_CONFIG_UPDATED",
+      agentId,
+      meta: {
+        printFormat: merged.printFormat,
+        labelSize: `${merged.labelWidthMm}x${merged.labelHeightMm}mm`,
+        defaultExpiryDays: merged.defaultExpiryDays,
+        voiceEnabled: merged.voiceEnabled,
+        wakeWordCutoff: merged.wakeWordCutoff,
+        otaAutoUpdate: merged.otaAutoUpdate,
+        otaChannel: merged.otaChannel,
+      },
+    });
+    this.persistToDisk();
+    return { agent, config: merged };
   }
 
   updateAgentDefaultPrinter(agentId: string, printerName: string | null): void {

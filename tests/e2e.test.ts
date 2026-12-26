@@ -1466,4 +1466,246 @@ describe("Alô Printer — E2E Functional & Security Suite", () => {
       await broker.close().catch(() => {});
     }
   });
+
+  it("22. Remote cloud DeviceConfig persists, pushes live agent.config over WS, applies defaults, and enforces cross-tenant 403", async () => {
+    const broker = createBrokerServer({ port: 0, host: "127.0.0.1" });
+    const { baseUrl } = await broker.listen();
+    let ws: WebSocket | undefined;
+
+    try {
+      const init = await initPairing(baseUrl, {
+        hostname: "ESP32-CFG-1",
+        platform: "esp32-s3",
+        version: "1.0.0-esp32",
+      });
+      await fetch(`${baseUrl}/api/agents/pair/approve`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Demo-Tenant-Token": MATRIZ_TOKEN },
+        body: JSON.stringify({ userCode: init.userCode, label: "Cozinha Cloud" }),
+      });
+      const poll = await pollPairingOnce(baseUrl, init.deviceCode);
+      assert.equal(poll.status, "approved");
+
+      let pushedConfig: Record<string, unknown> | null = null;
+      const wsUrl = baseUrl.replace(/^http/, "ws") + "/ws/agent";
+      ws = new WebSocket(wsUrl, {
+        headers: { Authorization: `Bearer ${poll.credentials.accessToken}` },
+      });
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString("utf8")) as {
+          type: string;
+          config?: Record<string, unknown>;
+        };
+        if (msg.type === "broker.welcome") {
+          ws!.send(
+            JSON.stringify({
+              type: "agent.hello",
+              version: "1.0.0-esp32",
+              hostname: "ESP32-CFG-1",
+              platform: "esp32-s3",
+              fwTarget: "lilygo-t-display-s3-voice",
+              supportedFormats: ["escpos", "tspl"],
+              printers: [{ name: "Impressora Dedicada (ESP32)", isDefault: true, status: "online" }],
+              defaultLabelPrinter: "Impressora Dedicada (ESP32)",
+            })
+          );
+        } else if (msg.type === "agent.config" && msg.config) {
+          pushedConfig = msg.config;
+        }
+      });
+      await new Promise<void>((resolve, reject) => {
+        ws!.once("open", () => resolve());
+        ws!.once("error", reject);
+      });
+      await waitFor(() => {
+        const a = broker.store.getAgent(poll.credentials.agentId);
+        return a?.fwTarget === "lilygo-t-display-s3-voice" ? a : null;
+      });
+
+      // Cross-tenant must be rejected (403)
+      const denyRes = await fetch(`${baseUrl}/api/agents/${poll.credentials.agentId}/config`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", "X-Demo-Tenant-Token": FILIAL_TOKEN },
+        body: JSON.stringify({ printFormat: "tspl" }),
+      });
+      assert.equal(denyRes.status, 403);
+
+      // Update remote config from Matriz tenant
+      const patchRes = await fetch(`${baseUrl}/api/agents/${poll.credentials.agentId}/config`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", "X-Demo-Tenant-Token": MATRIZ_TOKEN },
+        body: JSON.stringify({
+          printFormat: "tspl",
+          gapMm: 2.5,
+          density: 5,
+          defaultExpiryDays: 7,
+          wakeWordCutoff: 0.8,
+          speakerGain: 1.2,
+          voiceIdleTimeoutSec: 20,
+          otaChannel: "beta",
+        }),
+      });
+      assert.equal(patchRes.status, 200);
+      const patchBody = (await patchRes.json()) as {
+        ok: boolean;
+        online: boolean;
+        config: { printFormat: string; defaultExpiryDays: number; otaChannel: string; gapMm: number };
+      };
+      assert.equal(patchBody.ok, true);
+      assert.equal(patchBody.online, true);
+      assert.equal(patchBody.config.printFormat, "tspl");
+      assert.equal(patchBody.config.defaultExpiryDays, 7);
+      assert.equal(patchBody.config.otaChannel, "beta");
+
+      // Agent must receive live agent.config push over WS
+      const liveCfg = await waitFor(() => pushedConfig);
+      assert.equal(liveCfg.printFormat, "tspl");
+      assert.equal(liveCfg.wakeWordCutoff, 0.8);
+      assert.equal(liveCfg.speakerGain, 1.2);
+      assert.equal(liveCfg.voiceIdleTimeoutSec, 20);
+
+      // Omitting format on print job now respects remote cloud config ("tspl") instead of escpos!
+      const jobRes = await fetch(`${baseUrl}/api/print-jobs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Demo-Tenant-Token": MATRIZ_TOKEN },
+        body: JSON.stringify({
+          agentId: poll.credentials.agentId,
+          copies: 1,
+          label: { title: "Teste Cloud", widthMm: 60, heightMm: 40 },
+        }),
+      });
+      assert.equal(jobRes.status, 201);
+      const { job } = (await jobRes.json()) as { job: { format: string } };
+      assert.equal(job.format, "tspl");
+    } finally {
+      ws?.close();
+      await broker.close().catch(() => {});
+    }
+  });
+
+  it("23. ESP32 OTA upload validates 0xE9 magic, notifies matching online agents, and serves verified firmware binary", async () => {
+    const broker = createBrokerServer({ port: 0, host: "127.0.0.1" });
+    const { baseUrl } = await broker.listen();
+    let ws: WebSocket | undefined;
+
+    try {
+      const init = await initPairing(baseUrl, {
+        hostname: "ESP32-OTA-1",
+        platform: "esp32-s3",
+        version: "1.0.0-esp32",
+      });
+      await fetch(`${baseUrl}/api/agents/pair/approve`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Demo-Tenant-Token": MATRIZ_TOKEN },
+        body: JSON.stringify({ userCode: init.userCode, label: "LilyGO OTA" }),
+      });
+      const poll = await pollPairingOnce(baseUrl, init.deviceCode);
+      assert.equal(poll.status, "approved");
+
+      let checkUpdateCount = 0;
+      const wsUrl = baseUrl.replace(/^http/, "ws") + "/ws/agent";
+      ws = new WebSocket(wsUrl, {
+        headers: { Authorization: `Bearer ${poll.credentials.accessToken}` },
+      });
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString("utf8")) as { type: string };
+        if (msg.type === "broker.welcome") {
+          ws!.send(
+            JSON.stringify({
+              type: "agent.hello",
+              version: "1.0.0-esp32",
+              hostname: "ESP32-OTA-1",
+              platform: "esp32-s3",
+              fwTarget: "lilygo-t-display-s3-voice",
+              supportedFormats: ["tspl"],
+              printers: [{ name: "Impressora Dedicada (ESP32)", isDefault: true, status: "online" }],
+              defaultLabelPrinter: "Impressora Dedicada (ESP32)",
+            })
+          );
+        } else if (msg.type === "agent.check_update") {
+          checkUpdateCount++;
+        }
+      });
+      await new Promise<void>((resolve, reject) => {
+        ws!.once("open", () => resolve());
+        ws!.once("error", reject);
+      });
+      await waitFor(() => {
+        const a = broker.store.getAgent(poll.credentials.agentId);
+        return a?.fwTarget === "lilygo-t-display-s3-voice" ? a : null;
+      });
+
+      // Invalid binary (missing 0xE9 magic byte) must be rejected with 400
+      const badUpload = await fetch(
+        `${baseUrl}/api/firmware/esp32/upload?target=lilygo-t-display-s3-voice&version=1.0.1-esp32&channel=stable`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "X-Demo-Tenant-Token": MATRIZ_TOKEN,
+          },
+          body: Buffer.alloc(2048, 0xaa),
+        }
+      );
+      assert.equal(badUpload.status, 400);
+
+      // Valid fake ESP32 firmware image starting with 0xE9
+      const fwBytes = Buffer.alloc(4096, 0x42);
+      fwBytes[0] = 0xe9;
+      const expectedSha = crypto.createHash("sha256").update(fwBytes).digest("hex");
+
+      const okUpload = await fetch(
+        `${baseUrl}/api/firmware/esp32/upload?target=lilygo-t-display-s3-voice&version=1.0.1-esp32&channel=stable&rollout=true`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "X-Demo-Tenant-Token": MATRIZ_TOKEN,
+          },
+          body: fwBytes,
+        }
+      );
+      assert.equal(okUpload.status, 201);
+      const uploadBody = (await okUpload.json()) as {
+        ok: boolean;
+        notifiedAgents: number;
+        firmware: { version: string; sha256: string };
+      };
+      assert.equal(uploadBody.ok, true);
+      assert.equal(uploadBody.notifiedAgents, 1);
+      assert.equal(uploadBody.firmware.sha256, expectedSha);
+
+      // Online agent must receive agent.check_update push
+      await waitFor(() => (checkUpdateCount > 0 ? true : null));
+
+      // Agent queries /latest and downloads binary with Bearer JWT
+      const unauthLatest = await fetch(`${baseUrl}/api/agents/firmware/latest`);
+      assert.equal(unauthLatest.status, 401);
+
+      const latestRes = await fetch(`${baseUrl}/api/agents/firmware/latest`, {
+        headers: { Authorization: `Bearer ${poll.credentials.accessToken}` },
+      });
+      assert.equal(latestRes.status, 200);
+      const latestBody = (await latestRes.json()) as {
+        available: boolean;
+        version: string;
+        sha256: string;
+        downloadUrl: string;
+      };
+      assert.equal(latestBody.available, true);
+      assert.equal(latestBody.version, "1.0.1-esp32");
+      assert.equal(latestBody.sha256, expectedSha);
+
+      const dlRes = await fetch(latestBody.downloadUrl, {
+        headers: { Authorization: `Bearer ${poll.credentials.accessToken}` },
+      });
+      assert.equal(dlRes.status, 200);
+      assert.equal(dlRes.headers.get("x-firmware-sha256"), expectedSha);
+      const dlBytes = Buffer.from(await dlRes.arrayBuffer());
+      assert.equal(crypto.createHash("sha256").update(dlBytes).digest("hex"), expectedSha);
+    } finally {
+      ws?.close();
+      await broker.close().catch(() => {});
+    }
+  });
 });
